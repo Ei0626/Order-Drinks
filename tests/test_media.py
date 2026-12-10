@@ -119,6 +119,7 @@ def _adapter(kind, name):
     return (_asr_adapters() if kind == "asr" else _image_adapters())[name]
 
 
+@pytest.mark.expect_adapter_error
 @pytest.mark.parametrize("kind, name", ALL)
 def test_error_returns_empty(kind, name, tmp_path):
     """檔案不見、壞掉這類錯誤：照 ports 的約定回 ""，不要讓例外丟到核心。"""
