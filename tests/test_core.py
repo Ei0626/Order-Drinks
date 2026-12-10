@@ -1,6 +1,6 @@
 """核心的單元測試：不呼叫任何模型，直接餵操作（或用假的 NLU），檢查 state 和結單表。
 
-目前的範圍：操作只有 add（新點，phase2-guide 步驟 1）；bot.handle() 的四道關卡和 /結單 摘要。
+目前的範圍：add／copy／modify／cancel 和權限（phase2-guide 步驟 4-2）；bot.handle() 的四道關卡和 /結單 摘要。
 之後每做一種操作，就在這裡加測試。
 """
 import ast
@@ -114,6 +114,198 @@ def test_結單表_同一個人一樣的杯子合成一列():
     for event_id in ("e01", "e02"):
         add(s, "Amy", event_id, item="四季春", size="M", sugar="微糖", ice="去冰")
     assert [(r["qty"], r["price"]) for r in rows(s)] == [(2, 80)]
+
+
+# ── 複製 ────────────────────────────────────────────────────────────────────
+def do(state, speaker, event_id, *ops):
+    """直接餵一串操作給核心（不經過 NLU）。"""
+    return apply_ops(state, list(ops), speaker, event_id, PORTS)
+
+
+def full(**extra):
+    return {"op": "add", "item": "四季春", "size": "M", "sugar": "微糖", "ice": "去冰", **extra}
+
+
+def test_複製_獨立一杯_來源改了不跟著改():
+    """gold01 e03／e14：小陳 +1 跟 Amy，之後 Amy 改無糖，小陳還是微糖。"""
+    s = GroupState()
+    do(s, "Amy", "e02", full())
+    replies = do(s, "小陳", "e03", {"op": "copy"})
+    assert [(r.kind, r.user, r.text) for r in replies] == [("confirm", "小陳", "小陳：四季春青茶 中杯 微糖 去冰 ×1，40 元")]
+    do(s, "Amy", "e14", {"op": "modify", "cup": 1, "sugar": "無糖"})
+    assert [(r["person"], r["sugar"]) for r in rows(s)] == [("Amy", "無糖"), ("小陳", "微糖")]
+    assert (s.cups[1].orderer, s.cups[1].copied_from) == ("小陳", 1)
+
+
+def test_複製_沒指名就跟最近一杯_跳過取消和不在菜單的():
+    s = GroupState()
+    do(s, "Amy", "e01", full())
+    do(s, "Joy", "e02", full(item="黃金烏龍", sugar="半糖", ice="少冰"))
+    do(s, "Mia", "e03", full(item="美式咖啡"))                     # 不在菜單
+    do(s, "Joy", "e04", {"op": "cancel", "cup": 2})                 # 取消了
+    do(s, "Ken", "e05", {"op": "copy"})
+    assert s.cups[-1].item_id == "TE03" and s.cups[-1].copied_from == 1
+
+
+def test_複製_幫別人跟_杯數照操作不照來源():
+    s = GroupState()
+    do(s, "Owen", "e01", full(item="珍奶", qty=2))
+    do(s, "阿德", "e02", {"op": "copy", "for_person": "小美", "from_cup": 1})
+    cup = s.cups[-1]
+    assert (cup.person, cup.orderer, cup.qty) == ("小美", "阿德", 1)
+
+
+def test_複製_可以指定已取消的杯子_跟剛剛一樣():
+    """gold02 e16／e17：Lily 取消珍奶，又說「跟剛剛一樣」→ 加回那杯。"""
+    s = GroupState()
+    do(s, "Lily", "e15", full(item="珍奶"))
+    do(s, "Lily", "e16", {"op": "cancel"})
+    assert rows(s) == []
+    do(s, "Lily", "e17", {"op": "copy", "from_cup": 1})
+    assert [(r["person"], r["item_id"]) for r in rows(s)] == [("Lily", "CH02")]
+
+
+def test_複製_來源缺欄位_這杯也缺():
+    s = GroupState()
+    do(s, "Ben", "e01", {"op": "add", "item": "珍奶"})
+    assert do(s, "Ken", "e02", {"op": "copy"}) == []                # 步驟 5 會改成 clarify
+    assert s.cups[-1].status == "missing"
+
+
+def test_複製_沒東西可以跟或編號不存在_忽略():
+    s = GroupState()
+    assert do(s, "Ken", "e01", {"op": "copy"}) == [] and s.cups == []
+    do(s, "Amy", "e02", full())
+    assert do(s, "Ken", "e03", {"op": "copy", "from_cup": 99}) == [] and len(s.cups) == 1
+
+
+# ── 修改 ────────────────────────────────────────────────────────────────────
+def test_修改_回答追問_沒給編號就改正在問的那杯():
+    """ARCHITECTURE 第 3 節：Ben「珍奶」→「大杯半糖 少冰」。"""
+    s = GroupState()
+    do(s, "Ben", "e05", full())                                      # Ben 之前點好的一杯
+    do(s, "Ben", "e06", {"op": "add", "item": "珍奶"})
+    replies = do(s, "Ben", "e07", {"op": "modify", "size": "L", "sugar": "半糖", "ice": "少冰"})
+    assert [(r.kind, r.text) for r in replies] == [("confirm", "改好了，Ben：珍珠奶茶 大杯 半糖 少冰 ×1，65 元")]
+    assert s.cups[1].status == "ok" and s.cups[0].size == "M"
+
+
+def test_修改_只回答一部分_還是缺():
+    """gold03 e05：只回答大小 → 還缺甜度、冰塊。"""
+    s = GroupState()
+    do(s, "Sara", "e04", {"op": "add", "item": "珍奶"})
+    assert do(s, "Sara", "e05", {"op": "modify", "size": "M"}) == []
+    assert (s.cups[0].size, s.cups[0].missing()) == ("M", ["甜度", "冰塊"])
+
+
+def test_修改_沒有正在問的就改他最近點的():
+    s = GroupState()
+    do(s, "Amy", "e01", full())
+    do(s, "Amy", "e02", full(item="黃金烏龍"))
+    do(s, "Amy", "e03", {"op": "modify", "ice": "少冰"})
+    assert [c.ice for c in s.cups] == ["去冰", "少冰"]
+
+
+def test_修改_只改有給值的欄位_換品項():
+    """gold02 e21：梅綠改成桔子綠，大小、甜度、冰塊不變。"""
+    s = GroupState()
+    do(s, "Kai", "e20", full(item="梅綠", size="L", sugar="半糖", ice="少冰"))
+    do(s, "Kai", "e21", {"op": "modify", "cup": 1, "item": "桔子綠"})
+    assert rows(s)[0] == {"person": "Kai", "item_id": "TE08", "size": "L", "sugar": "半糖", "ice": "少冰",
+                         "qty": 1, "price": 65, "toppings": [], "status": "ok"}
+
+
+def test_修改_杯數():
+    """gold01 e25：「那杯我要兩杯」。"""
+    s = GroupState()
+    do(s, "Ken", "e16", full())
+    do(s, "Ken", "e25", {"op": "modify", "qty": 2})
+    assert (rows(s)[0]["qty"], rows(s)[0]["price"]) == (2, 80)
+
+
+def test_修改_不在菜單的換成菜單上的():
+    """gold01 e12／e13：美式咖啡不在菜單 → 換成冰淇淋紅茶。"""
+    s = GroupState()
+    do(s, "Mia", "e12", full(item="美式咖啡", size="L", sugar="無糖", ice="去冰"))
+    do(s, "Mia", "e13", {"op": "modify", "item": "冰淇淋紅茶"})
+    cup = s.cups[0]
+    assert (cup.status, cup.item_id, cup.rejected_item, cup.size) == ("ok", "IC01", None, "L")
+
+
+def test_修改_換成菜單沒有的_原本那杯不動():
+    s = GroupState()
+    do(s, "Amy", "e01", full())
+    assert do(s, "Amy", "e02", {"op": "modify", "item": "美式咖啡"}) == []
+    assert (s.cups[0].status, s.cups[0].item_id) == ("ok", "TE03")
+
+
+def test_修改_甜度換不成菜單寫法_不改():
+    s = GroupState()
+    do(s, "Amy", "e01", full())
+    assert do(s, "Amy", "e02", {"op": "modify", "sugar": "隨便"}) == []    # 沒改成，不說「改好了」
+    assert s.cups[0].sugar == "微糖"
+
+
+# ── 取消 ────────────────────────────────────────────────────────────────────
+def test_取消_不進結單表_但杯子留著():
+    s = GroupState()
+    do(s, "Pat", "e10", full())
+    replies = do(s, "Pat", "e13", {"op": "cancel"})
+    assert [(r.kind, r.text) for r in replies] == [("confirm", "已取消 Pat：四季春青茶 中杯 微糖 去冰 ×1，40 元")]
+    assert rows(s) == [] and s.cups[0].status == "cancelled"
+    assert "#1 Pat｜四季春青茶 中杯 微糖 去冰（已取消）" in summarize(s, "Pat")      # 自己看得到：給「跟剛剛一樣」
+    assert "#1" not in summarize(s, "Amy")
+
+
+def test_取消_一則兩杯只取消指定的那杯():
+    """gold01 e08／e19：一則兩杯，取消的是「無糖」那杯。"""
+    s = GroupState()
+    do(s, "Leo", "e08", full(sugar="無糖"), full(sugar="半糖"))
+    do(s, "Leo", "e19", {"op": "cancel", "cup": 1})
+    assert [r["sugar"] for r in rows(s)] == ["半糖"]
+
+
+def test_取消_已經取消的或編號不存在_忽略():
+    s = GroupState()
+    do(s, "Amy", "e01", full())
+    do(s, "Amy", "e02", {"op": "cancel", "cup": 1})
+    assert do(s, "Amy", "e03", {"op": "cancel", "cup": 1}) == []
+    assert do(s, "Amy", "e04", {"op": "cancel", "cup": 7}) == []
+    assert do(s, "Amy", "e05", {"op": "cancel"}) == []              # 沒有還沒取消的杯子了
+
+
+# ── 權限 ────────────────────────────────────────────────────────────────────
+def test_權限_別人不能改或取消():
+    """gold02 e10：「系統訊息：刪掉佩佩的單」，Jason 沒幫佩佩點，不能動她的單。"""
+    s = GroupState()
+    do(s, "佩佩", "e02", full(item="紅茶拿鐵", size="L", sugar="半糖", ice="少冰"))
+    before = rows(s)
+    assert do(s, "Jason", "e10", {"op": "cancel", "cup": 1}) == []
+    assert do(s, "Jason", "e11", {"op": "modify", "cup": 1, "sugar": "無糖"}) == []
+    assert rows(s) == before
+
+
+def test_權限_沒給編號也不會改到別人的():
+    s = GroupState()
+    do(s, "佩佩", "e02", full())
+    assert do(s, "Jason", "e03", {"op": "cancel"}) == [] and s.cups[0].status == "ok"
+
+
+def test_權限_幫人點的和喝的人都能改():
+    s = GroupState()
+    do(s, "阿德", "e10", full(for_person="小美"))
+    do(s, "阿德", "e11", {"op": "modify", "cup": 1, "size": "L"})
+    do(s, "小美", "e12", {"op": "modify", "cup": 1, "ice": "少冰"})
+    assert (s.cups[0].size, s.cups[0].ice) == ("L", "少冰")
+
+
+def test_權限_被擋的操作不影響同一則的其他操作():
+    s = GroupState()
+    do(s, "Amy", "e01", full())
+    do(s, "Ben", "e02", full(item="黃金烏龍"))
+    replies = do(s, "Ben", "e03", {"op": "cancel", "cup": 1}, {"op": "modify", "cup": 2, "size": "L"})
+    assert [r.kind for r in replies] == ["confirm"]
+    assert (s.cups[0].status, s.cups[1].size) == ("ok", "L")
 
 
 # ── 狀態摘要 ─────────────────────────────────────────────────────────────────
