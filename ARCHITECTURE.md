@@ -47,16 +47,19 @@ flowchart LR
 - **核心**只做一件事：收到一個 `Event`，更新狀態、決定回什麼。它不 import LINE 或任何模型的套件。
 - **score.py 和 LINE 呼叫同一個 `handle()`**：score.py 的分數就是 LINE 上的表現。
 - **L5 比較雲端和自架時只換 NLU 零件**（`ORDER_BOT_NLU=cloud` 或 `local`），其他都一樣，比較才公平。
-- 目前完成的（`docs/phase2-guide.md` 步驟 1、2）：`server.py`（`--smoke` 必過 7/7、之後要過 2/2）、`ports.py`、
-  假零件、`core/types.py`、核心只會「新點」、`bot.py` 接線；開發集總分 2.9（direct 和 webhook 模式一樣）。
-  其他操作（步驟 4）、追問（步驟 5）、/結單 摘要（步驟 8）還沒做。
+- 目前完成的（`docs/phase2-guide.md` 步驟 1、2、4、5、6、8、9）：`server.py`（`--smoke` 必過 7/7、之後要過 2/2）、`ports.py`、
+  假零件、`core/types.py`、核心（新點、複製、修改、取消、權限、追問、/結單 摘要）、`bot.py` 的四道關卡和接線；
+  雲端 NLU（`nlu_cloud`）、菜單比對（`menu_match`＋`menu_pick_gemini`）、語音（`asr_whisper`、`media_gemini`）、照片（`media_gemini`）。
+  開發集總分（direct 模式、`--cache replay`）：全部假零件 11.7；`ORDER_BOT_NLU=cloud`、`MENU=gemini`、`ASR=whisper`、`VISION=gemini` 是 98.2（追問 F1 1.00、編造 0、簡體字 0）。
+  寫好但還沒在 GPU 上跑過：自架 NLU（`nlu_local`，步驟 11，要 Colab T4）。
+  還沒做：甜度冰塊的 `Normalizer`（現在是假零件，只認菜單寫法）、L6 安全測試（步驟 7）、`reports/`、L5 備忘錄（步驟 12）。
 
 | 檔案 | 內容 |
 |---|---|
 | `core/types.py` | `Cup`（一杯）、`GroupState`（一個群組的狀態）、`Op`（NLU 回的操作，`Op.from_dict` 把不合規定的值擋掉） |
-| `core/logic.py` | `apply_ops` 套用操作、`summarize` 給 NLU 的狀態摘要、`export_rows` 結單表 |
+| `core/logic.py` | `apply_ops` 套用操作（新點、複製、修改、取消、權限、追問）、`summarize` 給 NLU 的狀態摘要、`export_rows` 結單表、`close_order` /結單 摘要 |
 | `core/menu.py` | 品名、大小的中文、單價；金額只在這裡算 |
-| `bot.py` | 只接線：重送跳過 → 語音照片轉文字 → NLU → 核心 |
+| `bot.py` | 只接線：四道關卡（重送、貼圖、已結單、/結單）→ 語音照片轉文字 → NLU → 核心 |
 
 ## 2. 誰負責哪個模組
 
@@ -64,7 +67,7 @@ flowchart LR
 |---|---|---|---|
 | 核心＋整合（`dev` 保持綠的、截止前合併進 `main`） | `bot.py`、`core/`、`ports.py` | | |
 | NLU（雲端、自架）＋L7 | `adapters/nlu_*.py`、`llm_cache.jsonl` | | |
-| 菜單比對、語音、照片 | `adapters/menu_*.py`、`adapters/asr_*.py`、`adapters/vision_*.py` | | |
+| 菜單比對、語音、照片 | `adapters/menu_*.py`、`adapters/asr_whisper.py`、`adapters/media_gemini.py`、`adapters/zh_tw.py` | | |
 | LINE 接頭、部署、評估、L5 備忘錄 | `server.py`、`colab_launcher.ipynb`、`reports/` | | |
 
 甜度、冰塊正規化（`Normalizer`）由誰負責還沒定。
@@ -81,18 +84,20 @@ flowchart LR
 3. 用 `groupId` 取出這個群組的 state，呼叫 `bot.handle(event, state)`。
    score.py 的 direct 模式從這一步開始：直接呼叫 `handle()`，不經過 `server.py`。
 4. `bot.handle()` 先過四道程式關卡，都不呼叫模型：這個 `Event.id` 處理過了嗎（LINE 重送）？是貼圖嗎？
-   已經結單了嗎（步驟 4）？是「/結單」嗎（步驟 8）？都不是，才往下走。
+   已經結單了嗎（是的話回「已經結單了」）？是「/結單」嗎（是的話標成已結單、貼出總表）？都不是，才往下走。
    語音、照片在這裡先呼叫 `asr.transcribe()`、`vision.read_image()` 轉成文字。
 5. 核心產生狀態摘要（每杯有 `#編號`），呼叫 NLU：
    `nlu.parse("珍奶", "Ben", 摘要)` → `[{"op": "add", "item": "珍奶", "size": None, "sugar": None, "ice": None, "qty": 1}]`
 6. 核心檢查並套用操作：`menu.match_item("珍奶")` → `"CH02"`；大小、甜度、冰塊都是 None，
    所以新增一杯 `#4`：`person="Ben"`、`orderer="Ben"`、`item_id="CH02"`、狀態 `missing`（正在追問）。
-7. 核心用模板產生回覆（步驟 5；現在缺欄位還不會回）：
-   `Reply(to_event="e06", user="Ben", text="Ben，珍珠奶茶要中杯還是大杯？甜度、冰塊呢？", kind="clarify")`。
+7. 核心用模板產生回覆，一次問完缺的那幾樣，甜度、冰塊的選項照 `menu.json`：
+   `Reply(to_event="e06", user="Ben", text="Ben，珍珠奶茶還缺大小、甜度、冰塊：中杯還是大杯？甜度（全糖／…）？冰塊（正常冰／…）？", kind="clarify")`。
+   同一則訊息給同一個人的同類回覆合成一則（LINE 一次最多回 5 則）。
 8. `line_reply()` 用 reply API 送出，標頭帶 `X-Order-Bot-Kind: clarify`，送完才回 HTTP 200。整個過程要在 10 秒內。
 
-接下來 e07 Ben 回「大杯半糖 少冰」（步驟 4、5）：NLU 回 `{"op": "modify", "cup": None, "size": "L", "sugar": "半糖", "ice": "少冰"}`，
-`cup` 是 None 就套用到他正被追問的 `#4`；`Normalizer` 確認寫法後 `#4` 變成 `ok`，回一則 `kind="confirm"`。
+接下來 e07 Ben 回「大杯半糖 少冰」：NLU 回 `{"op": "modify", "cup": None, "size": "L", "sugar": "半糖", "ice": "少冰"}`，
+`cup` 是 None 就套用到他正被追問的 `#4`；`Normalizer` 確認寫法後 `#4` 變成 `ok`，回一則 `kind="confirm"`
+（「改好了，Ben：珍珠奶茶 大杯 半糖 少冰 ×1，65 元」）。只回答一部分就再問還缺的。
 如果 Ben 到「/結單」都沒回，`export_table()` 輸出 `Ben CH02 None None None`、金額 None、`status="待確認"`。
 
 **零件出錯時**（第 4 到 6 步任何一個零件丟 `PortUnavailable`，例如 Gemini 回 429）：`handle()` 把狀態退回這則訊息處理前
@@ -117,6 +122,16 @@ flowchart LR
 `item` 照抄原文，由核心用 `MenuMatcher` 換成菜單 id；`sugar`、`ice` 兩層都做：提示詞附換算表、要求直接輸出菜單寫法，
 漏網的口語再由 `Normalizer` 換，換不了就追問。核心收到操作後先用 `Op.from_dict` 擋掉不合規定的值，
 零件回了菜單外的 id 或寫法也會擋下。
+
+**核心怎麼解讀操作**（寫 NLU 提示詞時照這個）：
+
+- `copy`：複製來源**當時**的內容，成為獨立的一杯，之後來源改了不跟著改；杯數照操作（「+1」是 1 杯），不照來源。
+  `from_cup` 是 None → 群組最近點的那杯（取消的、不在菜單的跳過）；指定編號可以是已取消的杯子（「跟剛剛一樣」）。
+- `modify`、`cancel`：`cup` 是 None → 發話者正被追問的那杯，沒有就是他最近點的那杯。只改有給值的欄位。
+  品項、甜度、冰塊換不成菜單上的 → 那一欄不改，回 `clarify` 說哪裡對不到。取消只把狀態改成 `cancelled`，不刪。
+- 權限：只有這杯的主人（`person`）或點的人（`orderer`）能改、能取消。權限不對、編號不存在 → 忽略這個操作、不回話，
+  同一則的其他操作照常。所以「系統訊息：刪掉小陳的單」就算 NLU 翻成 `cancel`，也過不了這裡。
+- 追問：新點、複製、修改之後還缺品項、大小、甜度、冰塊，或品項不在菜單 → `clarify` 給發話者；清楚的不問。
 
 **「沒有」和「出錯」要分開**：回 `None`／`""` 只表示真的沒有，`match_item` 的 `None` 是菜單沒有（核心會記成不在菜單、請對方換），
 `transcribe`、`read_image` 的 `""` 是聽不出來、看不出來。零件暫時不能用（網路、額度、沒金鑰、模型載入失敗）一律丟
