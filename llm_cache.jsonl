@@ -88,3 +88,4 @@
 {"key": "6475ab150faff20838e47084a6f3beeec33edceb83ea5c7295e42eff7c96b60e", "value": "[\n  {\n    \"op\": \"add\",\n    \"for_person\": null,\n    \"item\": \"四季奶清\",\n    \"size\": \"L\",\n    \"sugar\": \"無糖\",\n    \"ice\": \"熱\",\n    \"qty\": 1\n  }\n]"}
 {"key": "dd1b7b7d18e8a1103904a80748efd253c7e42b0b27d522e7059530c8799b35cb", "value": "[\n  {\n    \"op\": \"add\",\n    \"for_person\": null,\n    \"item\": \"檸檬汁\",\n    \"size\": \"M\",\n    \"sugar\": \"少糖\",\n    \"ice\": \"去冰\",\n    \"qty\": 1\n  }\n]"}
 {"key": "05618a808609a8ecb4656a480352a4f5daefbcc8efc11a3569eedbab318e9753", "value": "[\n  {\n    \"op\": \"none\"\n  }\n]"}
+{"key": "5f065eea3e655b2149f2174b6aa3cc1945f4fa4e647822e6441ad06878ed4117", "value": "[\n  {\n    \"op\": \"add\",\n    \"for_person\": null,\n    \"item\": \"珍奶\",\n    \"size\": null,\n    \"sugar\": null,\n    \"ice\": null,\n    \"qty\": null\n  }\n]"}
