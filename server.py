@@ -36,6 +36,7 @@ import sys
 import tempfile
 import threading
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -76,7 +77,7 @@ else:
     DATA = os.environ.get("LINE_API_DATA_BASE", "https://api-data.line.me")
 
 import bot  # noqa: E402  你們的核心：new_state / handle / export_table
-from contract import Event  # noqa: E402
+from contract import Event, OrderLine  # noqa: E402
 
 TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
 MEDIA = pathlib.Path(tempfile.mkdtemp(prefix="orderbot_media_"))   # 下載的語音、照片放這裡
@@ -86,37 +87,116 @@ names = {}                      # userId → 顯示名稱（查過就記住）
 
 
 # ── LINE port：所有和 LINE 說話的地方都在這四個函式 ──────────────────────────
+LINE_TIMEOUT = 5                # 每次呼叫 LINE 最多等幾秒：整則訊息要在 10 秒內處理完
+MAX_MESSAGES = 5                # reply API 一次最多 5 則
+MAX_TEXT = 5000                 # LINE 一則文字訊息最多 5000 字
+
+
 def call_line(url, body=None, headers=None):
+    """對 LINE 送 HTTP 請求：有 body 就 POST JSON，沒有就 GET。回傳 (HTTP 狀態碼, 回應的 bytes)。
+
+    一定帶 Authorization: Bearer <LINE_CHANNEL_ACCESS_TOKEN>。LINE 回 4xx／5xx 不丟例外，
+    交給呼叫的人看狀態碼決定；連不上、逾時才會丟例外。
+    """
     h = {"Authorization": f"Bearer {TOKEN}", **(headers or {})}
     data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        h["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=h, method="GET" if data is None else "POST")
+    try:
+        with urllib.request.urlopen(req, timeout=LINE_TIMEOUT) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as ex:      # LINE 回錯誤：把狀態碼和內容交回去
+        return ex.code, ex.read()
 
 
 def line_reply(reply_token, replies):
     """把 bot 的 Reply 送回群組。一次最多 5 則；X-Order-Bot-Kind 告訴 score.py 每則是什麼。"""
+    replies = [r for r in replies if str(get(r, "text") or "").strip()]   # 空白訊息 LINE 會整批拒絕
+    if not reply_token or not replies:
+        return
+    if len(replies) > MAX_MESSAGES:
+        print(f"✗ bot.handle() 回了 {len(replies)} 則，LINE 一次最多 {MAX_MESSAGES} 則：後面的沒送出")
+        replies = replies[:MAX_MESSAGES]
+    messages = [{"type": "text", "text": str(get(r, "text"))[:MAX_TEXT]} for r in replies]
+    kinds = ",".join(get(r, "kind") or "other" for r in replies)         # 順序和 messages 一樣
+    code, body = call_line(f"{API}/v2/bot/message/reply",
+                           {"replyToken": reply_token, "messages": messages},
+                           {"X-Order-Bot-Kind": kinds})
+    if code != 200:
+        print(f"✗ 回覆送不出去：HTTP {code} {body[:200].decode('utf-8', 'replace')}")
+
 
 def line_name(source):
     """查這個人在群組裡的顯示名稱；查不到就用 userId。"""
+    uid = source.get("userId") or ""
+    if not uid:
+        return "（不知道是誰）"
+    if uid in names:
+        return names[uid]
+    if source.get("groupId"):
+        url = f"{API}/v2/bot/group/{source['groupId']}/member/{uid}"
+    elif source.get("roomId"):
+        url = f"{API}/v2/bot/room/{source['roomId']}/member/{uid}"
+    else:                                       # 一對一聊天
+        url = f"{API}/v2/bot/profile/{uid}"
+    try:
+        code, body = call_line(url)
+        if code == 200:
+            names[uid] = json.loads(body).get("displayName") or uid   # 只記查成功的，失敗下次再查
+            return names[uid]
+        print(f"✗ 查不到 {uid} 的名字：HTTP {code}，先用 userId")
+    except Exception as ex:
+        print(f"✗ 查名字時連不上 LINE（{type(ex).__name__}），先用 userId")
+    return uid
 
 
 def line_content(message_id, suffix):
     """下載語音或照片，回傳檔案路徑（Event.file）。"""
+    code, data = call_line(f"{DATA}/v2/bot/message/{message_id}/content")
+    if code != 200:
+        raise RuntimeError(f"下載訊息 {message_id} 的內容失敗：HTTP {code}")
+    path = MEDIA / f"{message_id}{suffix}"
+    path.write_bytes(data)
+    return str(path)
+
+
+ROW_FIELDS = [f.name for f in dataclasses.fields(OrderLine)]
+
 
 def to_row(x):
-    """把 bot.export_table() 的一列轉成 dict，給 /table 回傳。"""
-    return {
-        "user": x.user,
-        "name": names.get(x.user, x.user),
-        "text": x.text,
-        "ts": x.ts.astimezone(TAIPEI).isoformat(),
-        "kind": x.kind,
-    }
+    """把 bot.export_table() 的一列轉成 dict，給 /table 回傳。
+
+    欄位照 contract/types.py 的 OrderLine；bot 回 dict 時少的欄位補 OrderLine 的預設值
+    （qty=1、status="ok"…），連 person、item_id 都沒有就是 bot.py 的錯，直接丟例外。
+    """
+    if dataclasses.is_dataclass(x):
+        return dataclasses.asdict(x)
+    return dataclasses.asdict(OrderLine(**{k: v for k, v in x.items() if k in ROW_FIELDS}))
+
 
 # ── 轉換：LINE 的格式 ⇄ 契約的格式 ─────────────────────────────────────────
 def get(obj, name):
     """Reply／OrderLine 可以是 dataclass，也可以是 dict。"""
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
 
 def to_event(e):
     """把 LINE 的訊息事件轉成契約的 Event。"""
+    m = e["message"]
+    ts = datetime.datetime.fromtimestamp(e["timestamp"] / 1000, TAIPEI).strftime("%H:%M:%S")
+    file = None
+    if m["type"] in ("audio", "image"):           # 語音、照片：先下載，Event.file 是本機路徑
+        file = line_content(m["id"], ".m4a" if m["type"] == "audio" else ".jpg")
+    return Event(
+        id=e.get("webhookEventId") or m["id"],    # LINE 重送時 webhookEventId 一樣：bot 靠它只算一次
+        ts=ts,
+        user=line_name(e["source"]),
+        type=m["type"],
+        text=m.get("text") if m["type"] == "text" else None,
+        file=file,
+    )
 
 # ── HTTP 伺服器：三個網址（contract/webhook.md §2）──────────────────────────
 class Handler(http.server.BaseHTTPRequestHandler):
