@@ -8,6 +8,8 @@ ITEMS = {item["id"]: item for item in MENU["items"]}
 SIZE_NAMES = MENU["size_names"]            # {"M": "中杯", "L": "大杯"}
 SUGAR_LEVELS = set(MENU["sugar_levels"])
 ICE_LEVELS = set(MENU["ice_levels"])
+SUGAR_CHOICES = list(MENU["sugar_levels"])  # 照菜單的順序：追問時列給客人選
+ICE_CHOICES = list(MENU["ice_levels"])
 
 
 def item_name(item_id):
