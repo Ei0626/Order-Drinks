@@ -37,7 +37,7 @@ def apply_ops(state, ops, speaker, event_id, ports):
 
 
 def merge_replies(replies):
-    """給同一個人、同一種 kind 的回覆合成一則（換行分開）。
+    """給同一個人、同一種 kind 的回覆合成一則（換行分開；好幾行的確認之間空一行，才分得出是哪一杯）。
 
     LINE 一次最多回 5 則，一張照片可能有六七杯；合起來群組裡也比較不洗版。
     """
@@ -45,7 +45,7 @@ def merge_replies(replies):
     for r in replies:
         key = (r.user, r.kind)
         if key in merged:
-            merged[key].text += "\n" + r.text
+            merged[key].text += ("\n\n" if "\n" in r.text else "\n") + r.text
         else:
             merged[key] = Reply(to_event=r.to_event, user=r.user, text=r.text, kind=r.kind)
     return list(merged.values())
@@ -96,7 +96,7 @@ def modify_cup(state, op, speaker, event_id, ports):
     if cup is None:
         return []
     rejected = apply_fields(cup, op, ports)
-    return settle(cup, event_id, speaker, prefix="改好了，", rejected=rejected)
+    return settle(cup, event_id, speaker, title="✅ 訂單已修改", rejected=rejected)
 
 
 def apply_fields(cup, op, ports):
@@ -184,10 +184,10 @@ def to_ice(raw, ports):
     return ice if ice in ICE_LEVELS else None
 
 
-def settle(cup, event_id, speaker, prefix="", rejected=()):
+def settle(cup, event_id, speaker, title="✅ 訂單已收到", rejected=()):
     """新點、複製、修改之後重新判斷這杯的狀態，決定回確認還是追問。
 
-    四樣都齊、這次說的都對得到菜單 → confirm；否則 → clarify 給發話者，一次問完。
+    四樣都齊、這次說的都對得到菜單 → confirm（confirm_text，第一行是 title）；否則 → clarify 給發話者，一次問完。
     rejected：這次有說、但換不成菜單上的 [(欄位, 原文)]（apply_fields 回的）。
     """
     if cup.item_id is None and cup.rejected_item:
@@ -197,7 +197,7 @@ def settle(cup, event_id, speaker, prefix="", rejected=()):
     else:
         cup.status = "ok"
     if cup.status == "ok" and not rejected:
-        return [Reply(to_event=event_id, user=speaker, text=prefix + describe(cup), kind="confirm")]
+        return [Reply(to_event=event_id, user=speaker, text=confirm_text(cup, title), kind="confirm")]
     return [Reply(to_event=event_id, user=speaker, text=clarify_text(cup, speaker, rejected), kind="clarify")]
 
 
@@ -235,6 +235,26 @@ def clarify_text(cup, speaker, rejected=()):
         name = item_name(cup.item_id) if cup.item_id else "這杯"
         parts.append(f"{whose}{name}還缺{'、'.join(missing)}：" + "".join(QUESTIONS[m] for m in missing))
     return f"{speaker}，" + "".join(parts)
+
+
+def confirm_text(cup, title):
+    """點單、修改後的確認：一樣一行。只在四樣都齊（status ok）時用，所以一定有金額。
+
+    ✅ 訂單已收到
+    品項：四季春青茶
+    大小：中杯
+    甜度：微糖
+    冰塊：去冰
+    數量：1 杯
+    金額：NT$40
+    """
+    return (f"{title}\n"
+            f"品項：{item_name(cup.item_id)}\n"
+            f"大小：{size_name(cup.size)}\n"
+            f"甜度：{cup.sugar}\n"
+            f"冰塊：{cup.ice}\n"
+            f"數量：{cup.qty} 杯\n"
+            f"金額：NT${line_price(cup.item_id, cup.size, cup.qty)}")
 
 
 def describe(cup):

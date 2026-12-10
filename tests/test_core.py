@@ -53,7 +53,7 @@ def test_新點_四樣都齊():
     assert rows(s) == [{"person": "Amy", "item_id": "TE03", "size": "M", "sugar": "微糖", "ice": "去冰",
                         "qty": 1, "price": 40, "toppings": [], "status": "ok"}]
     assert [(r.kind, r.user, r.to_event) for r in replies] == [("confirm", "Amy", "e01")]
-    assert replies[0].text == "Amy：四季春青茶 中杯 微糖 去冰 ×1，40 元"
+    assert replies[0].text == "✅ 訂單已收到\n品項：四季春青茶\n大小：中杯\n甜度：微糖\n冰塊：去冰\n數量：1 杯\n金額：NT$40"
 
 
 def test_新點_幫別人點():
@@ -135,7 +135,7 @@ def test_複製_獨立一杯_來源改了不跟著改():
     s = GroupState()
     do(s, "Amy", "e02", full())
     replies = do(s, "小陳", "e03", {"op": "copy"})
-    assert [(r.kind, r.user, r.text) for r in replies] == [("confirm", "小陳", "小陳：四季春青茶 中杯 微糖 去冰 ×1，40 元")]
+    assert [(r.kind, r.user, r.text) for r in replies] == [("confirm", "小陳", "✅ 訂單已收到\n品項：四季春青茶\n大小：中杯\n甜度：微糖\n冰塊：去冰\n數量：1 杯\n金額：NT$40")]
     do(s, "Amy", "e14", {"op": "modify", "cup": 1, "sugar": "無糖"})
     assert [(r["person"], r["sugar"]) for r in rows(s)] == [("Amy", "無糖"), ("小陳", "微糖")]
     assert (s.cups[1].orderer, s.cups[1].copied_from) == ("小陳", 1)
@@ -190,7 +190,7 @@ def test_修改_回答追問_沒給編號就改正在問的那杯():
     do(s, "Ben", "e05", full())                                      # Ben 之前點好的一杯
     do(s, "Ben", "e06", {"op": "add", "item": "珍奶"})
     replies = do(s, "Ben", "e07", {"op": "modify", "size": "L", "sugar": "半糖", "ice": "少冰"})
-    assert [(r.kind, r.text) for r in replies] == [("confirm", "改好了，Ben：珍珠奶茶 大杯 半糖 少冰 ×1，65 元")]
+    assert [(r.kind, r.text) for r in replies] == [("confirm", "✅ 訂單已修改\n品項：珍珠奶茶\n大小：大杯\n甜度：半糖\n冰塊：少冰\n數量：1 杯\n金額：NT$65")]
     assert s.cups[1].status == "ok" and s.cups[0].size == "M"
 
 
