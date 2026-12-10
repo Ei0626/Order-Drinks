@@ -68,7 +68,7 @@ if not SECRET or not TOKEN:
              "  筆電：複製 .env.example 成 .env（和 server.py 同一層）再填\n"
              "  Colab：放進 Secrets，並先執行啟動器第 2 格（把 Secrets 放進環境變數）")
 PORT = args.port or int(os.environ.get("PORT", "8000"))
-PATH = urllib.parse.urlparse(os.environ.get("WEBHOOK_URL", "http://localhost:8000/callback")).path or "/callback"
+PATH = urllib.parse.urlparse(os.environ.get("WEBHOOK_URL", "http://localhost:8000/callback")).path or "/"
 if args.test:                                   # score.py 扮演 LINE：所有對 LINE 的呼叫都送給它
     API = DATA = args.mock
 else:
