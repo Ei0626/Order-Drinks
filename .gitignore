@@ -1,0 +1,27 @@
+# 金鑰：絕對不要 commit（commit 了要扣分，而且要馬上到後台作廢重發）
+.env
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# 筆電上跑 score.py 產生的報告（要給備忘錄引用的，存進 reports/ 再 commit）
+/report.json
+/report.html
+/score.txt
+
+# 伺服器的紀錄（Colab 啟動器會寫在 repo 最上層）
+server.log
+server-test.log
+
+# Jupyter／編輯器／作業系統
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 注意：llm_cache.jsonl 和 tools/phase2/dev/media/ 要 commit（CI 重播、開發集要用），不要加進來
