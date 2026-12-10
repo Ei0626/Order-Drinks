@@ -1,6 +1,6 @@
 """零件的登記處：用環境變數選每個 port 用哪個零件，沒設定就用假零件。
 
-    ORDER_BOT_NLU=fake          之後：cloud（雲端 LLM）、local（Colab T4 自架）
+    ORDER_BOT_NLU=fake          cloud（Gemini）、local（Colab T4 自架，L7）
     ORDER_BOT_MENU=fake         rules（L2 第 1–3 步，不呼叫模型）、gemini（再加第 4 步：LLM 從候選挑）
     ORDER_BOT_NORMALIZER=fake
     ORDER_BOT_ASR=fake          gemini（雲端）、whisper（自架，L7）
@@ -36,7 +36,7 @@ def _part(module, class_name):
 
 # port 名稱 → {零件名稱: 建立零件的函式}
 REGISTRY = {
-    "nlu": {"fake": _fake("FakeNLU")},
+    "nlu": {"fake": _fake("FakeNLU"), "cloud": _part("nlu_cloud", "CloudNLU"), "local": _part("nlu_local", "LocalNLU")},
     "menu": {"fake": _fake("FakeMenu"), "rules": _part("menu_match", "MenuMatch"), "gemini": _menu_gemini},
     "normalizer": {"fake": _fake("FakeNormalizer")},
     "asr": {"fake": _fake("FakeASR"), "gemini": _part("media_gemini", "GeminiASR"),

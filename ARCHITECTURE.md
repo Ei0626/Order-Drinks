@@ -47,10 +47,12 @@ flowchart LR
 - **核心**只做一件事：收到一個 `Event`，更新狀態、決定回什麼。它不 import LINE 或任何模型的套件。
 - **score.py 和 LINE 呼叫同一個 `handle()`**：score.py 的分數就是 LINE 上的表現。
 - **L5 比較雲端和自架時只換 NLU 零件**（`ORDER_BOT_NLU=cloud` 或 `local`），其他都一樣，比較才公平。
-- 目前完成的（`docs/phase2-guide.md` 步驟 1、2、4-2、5、8）：`server.py`（`--smoke` 必過 7/7、之後要過 2/2）、`ports.py`、
+- 目前完成的（`docs/phase2-guide.md` 步驟 1、2、4、5、6、8、9）：`server.py`（`--smoke` 必過 7/7、之後要過 2/2）、`ports.py`、
   假零件、`core/types.py`、核心（新點、複製、修改、取消、權限、追問、/結單 摘要）、`bot.py` 的四道關卡和接線；
-  開發集總分 11.7（全部用假零件，direct 模式）。
-  還沒做：雲端 NLU 零件（步驟 4-1，分數要靠它才會上來）。菜單比對、語音、照片的零件在 `l2-l4-menu-media` branch，還沒合併進 `dev`。
+  雲端 NLU（`nlu_cloud`）、菜單比對（`menu_match`＋`menu_pick_gemini`）、語音（`asr_whisper`、`media_gemini`）、照片（`media_gemini`）。
+  開發集總分（direct 模式、`--cache replay`）：全部假零件 11.7；`ORDER_BOT_NLU=cloud`、`MENU=gemini`、`ASR=whisper`、`VISION=gemini` 是 98.2（追問 F1 1.00、編造 0、簡體字 0）。
+  寫好但還沒在 GPU 上跑過：自架 NLU（`nlu_local`，步驟 11，要 Colab T4）。
+  還沒做：甜度冰塊的 `Normalizer`（現在是假零件，只認菜單寫法）、L6 安全測試（步驟 7）、`reports/`、L5 備忘錄（步驟 12）。
 
 | 檔案 | 內容 |
 |---|---|
@@ -65,7 +67,7 @@ flowchart LR
 |---|---|---|---|
 | 核心＋整合（`dev` 保持綠的、截止前合併進 `main`） | `bot.py`、`core/`、`ports.py` | | |
 | NLU（雲端、自架）＋L7 | `adapters/nlu_*.py`、`llm_cache.jsonl` | | |
-| 菜單比對、語音、照片 | `adapters/menu_*.py`、`adapters/asr_*.py`、`adapters/vision_*.py` | | |
+| 菜單比對、語音、照片 | `adapters/menu_*.py`、`adapters/asr_whisper.py`、`adapters/media_gemini.py`、`adapters/zh_tw.py` | | |
 | LINE 接頭、部署、評估、L5 備忘錄 | `server.py`、`colab_launcher.ipynb`、`reports/` | | |
 
 甜度、冰塊正規化（`Normalizer`）由誰負責還沒定。
