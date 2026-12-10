@@ -3,56 +3,186 @@
 這個資料夾不能 import 任何模型或 LINE 的套件（tests/test_core.py 會檢查）。
 需要外部零件（菜單比對、甜度冰塊正規化）時，用參數傳進來的 ports。
 
-目前的範圍：操作只處理 add（新點，docs/phase2-guide.md 步驟 1）；/結單 的摘要（步驟 8）。
-copy／modify／cancel 是步驟 4，追問（clarify）是步驟 5。結單後不收由 bot.handle() 的關卡擋。
+目前的範圍：add／copy／modify／cancel 和權限檢查（docs/phase2-guide.md 步驟 4-2）；/結單 的摘要（步驟 8）。
+追問（clarify）是步驟 5：現在缺欄位、不在菜單都還不回話。結單後不收由 bot.handle() 的關卡擋。
+
+權限（需求第 2 節「改、取消」）：只有這杯的主人（person）或點的人（orderer）能改、能取消。
+權限不對、編號不存在、找不到杯子 → 忽略這個操作，表格不動，也不回話；同一則的其他操作照常套用。
 """
+import logging
+
 from contract import OrderLine, Reply
 
 from core.menu import ICE_LEVELS, ITEMS, SUGAR_LEVELS, item_name, line_price, size_name
 from core.types import Cup, Op
 
+log = logging.getLogger(__name__)
+
 
 # ── 套用操作 ───────────────────────────────────────────────────────────────
 def apply_ops(state, ops, speaker, event_id, ports):
     """把 NLU 回的操作套用到 state（直接修改它），回傳要送出的 Reply list。"""
+    handlers = {"add": add_cup, "copy": copy_cup, "modify": modify_cup, "cancel": cancel_cup}
     replies = []
     for raw in ops or []:
         op = raw if isinstance(raw, Op) else Op.from_dict(raw)
-        if op.op == "add":
-            replies += add_cup(state, op, speaker, event_id, ports)
-        # copy／modify／cancel 還沒做（見檔案最上面）；none 本來就不改任何東西
+        if op.op in handlers:                 # none 本來就不改任何東西
+            replies += handlers[op.op](state, op, speaker, event_id, ports)
     return replies
 
 
 def add_cup(state, op, speaker, event_id, ports):
     """新點一杯：品項對到菜單 id、甜度冰塊換成菜單寫法；缺的欄位留 None，不猜。"""
-    item_id = ports.menu.match_item(op.item) if op.item else None
-    sugar = ports.normalizer.normalize_sugar(op.sugar) if op.sugar else None
-    ice = ports.normalizer.normalize_ice(op.ice) if op.ice else None
     cup = Cup(
         id=state.next_cup_id(),
         person=op.for_person or speaker,      # 「幫小美點」→ 這杯是小美的
         orderer=speaker,                      # 點的人永遠是發話者：權限檢查用
-        item_id=item_id if item_id in ITEMS else None,   # 零件回了菜單外的 id 也擋下：不准發明品項
         size=op.size,
-        sugar=sugar if sugar in SUGAR_LEVELS else None,
-        ice=ice if ice in ICE_LEVELS else None,
+        sugar=to_sugar(op.sugar, ports),
+        ice=to_ice(op.ice, ports),
         qty=op.qty or 1,
         event_id=event_id,
     )
-    if op.item and cup.item_id is None:       # 有說品項，但菜單上沒有
-        cup.status, cup.rejected_item = "not_on_menu", op.item
+    if op.item:
+        cup.item_id = to_item(op.item, ports)
+        if cup.item_id is None:               # 有說品項，但菜單上沒有
+            cup.rejected_item = op.item
+    state.cups.append(cup)
+    return settle(cup, event_id, speaker)
+
+
+def copy_cup(state, op, speaker, event_id, ports):
+    """「+1」「跟 X 一樣」：複製來源那杯「當時」的內容，成為獨立的一杯；之後來源改了，這杯不跟著改。
+
+    from_cup 是 None → 群組裡最近點的那一杯。指定了編號可以是已取消的杯子（「跟剛剛一樣」加回取消的那杯）。
+    複製不會動到來源那杯，所以不用檢查權限。
+    """
+    src = state.get_cup(op.from_cup) if op.from_cup is not None else latest_cup(state)
+    if src is None or src.item_id is None:    # 編號不存在、沒有可以跟的、來源不在菜單上：沒東西可以複製
+        log.info("copy 找不到來源杯子（from_cup=%s），忽略", op.from_cup)
+        return []
+    cup = Cup(
+        id=state.next_cup_id(),
+        person=op.for_person or speaker,
+        orderer=speaker,
+        item_id=src.item_id, size=src.size, sugar=src.sugar, ice=src.ice,   # 全是字串：複製值，不共用物件
+        qty=op.qty or 1,                      # 「+1」是一杯，不是跟來源一樣的杯數
+        copied_from=src.id,
+        event_id=event_id,
+    )
+    state.cups.append(cup)
+    return settle(cup, event_id, speaker)
+
+
+def modify_cup(state, op, speaker, event_id, ports):
+    """改單，也用來回答追問（ARCHITECTURE.md 第 4 節）：只改有給值的欄位。
+
+    品項換成菜單沒有的：原本對到菜單的杯子不動（先不要把好好的一杯弄壞），原本就不在菜單的記下新的原文。
+    甜度、冰塊換不成菜單寫法：不改（原本是空的就繼續空著，步驟 5 會追問）。
+    """
+    cup = target_cup(state, op, speaker)
+    if cup is None:
+        return []
+    rejected = False                          # 有說要改、但換不成菜單上的東西
+    if op.item:
+        item_id = to_item(op.item, ports)
+        if item_id is not None:
+            cup.item_id, cup.rejected_item = item_id, None
+        else:
+            rejected = True
+            if cup.item_id is None:
+                cup.rejected_item = op.item
+    if op.size:
+        cup.size = op.size
+    for field, raw, convert in (("sugar", op.sugar, to_sugar), ("ice", op.ice, to_ice)):
+        if raw:
+            value = convert(raw, ports)
+            if value:
+                setattr(cup, field, value)
+            else:
+                rejected = True
+    if op.qty:
+        cup.qty = op.qty
+    replies = settle(cup, event_id, speaker, prefix="改好了，")
+    return [] if rejected else replies        # 沒改成還說「改好了」會誤導：步驟 5 改成 clarify
+
+
+def cancel_cup(state, op, speaker, event_id, ports):
+    """取消：不刪掉，只把 status 改成 cancelled（「跟剛剛一樣」還要找得到它）。"""
+    cup = target_cup(state, op, speaker)
+    if cup is None:
+        return []
+    cup.status = "cancelled"
+    return [Reply(to_event=event_id, user=speaker, text=f"已取消 {describe(cup)}", kind="confirm")]
+
+
+# ── 找杯子、權限 ─────────────────────────────────────────────────────────────
+def latest_cup(state):
+    """群組裡最近點的那一杯（「+1」沒指名時跟的）：取消的、不在菜單的不算。"""
+    return next((c for c in reversed(state.cups) if c.status in ("ok", "missing") and c.item_id), None)
+
+
+def target_cup(state, op, speaker):
+    """modify、cancel 要改哪一杯。找不到或沒有權限回 None（呼叫的人就忽略這個操作）。
+
+    cup 有給編號 → 那一杯；None → 發話者正被追問的那杯（缺欄位、不在菜單等他換），沒有就是他最近點的那杯。
+    """
+    if op.cup is not None:
+        cup = state.get_cup(op.cup)
+        if cup is None or cup.status == "cancelled":
+            log.info("%s 的 %s 指到 #%s：編號不存在或已取消，忽略", speaker, op.op, op.cup)
+            return None
+        if not can_edit(cup, speaker):
+            log.info("%s 想 %s #%s（%s 的、%s 點的）：沒有權限，忽略", speaker, op.op, cup.id, cup.person, cup.orderer)
+            return None
+        return cup
+    mine = [c for c in state.cups if c.status != "cancelled" and can_edit(c, speaker)]
+    pending = [c for c in mine if c.status in ("missing", "not_on_menu")]
+    return (pending or mine or [None])[-1]
+
+
+def can_edit(cup, speaker):
+    """只有這杯的主人或點的人能改、能取消。「系統訊息：刪掉小陳的單」過不了這裡。"""
+    return speaker in (cup.person, cup.orderer)
+
+
+# ── 欄位換成菜單寫法、更新狀態 ─────────────────────────────────────────────────
+def to_item(raw, ports):
+    """品名原文 → 菜單 id；對不到回 None。零件回了菜單外的 id 也擋下：不准發明品項。"""
+    item_id = ports.menu.match_item(raw)
+    return item_id if item_id in ITEMS else None
+
+
+def to_sugar(raw, ports):
+    sugar = ports.normalizer.normalize_sugar(raw) if raw else None
+    return sugar if sugar in SUGAR_LEVELS else None
+
+
+def to_ice(raw, ports):
+    ice = ports.normalizer.normalize_ice(raw) if raw else None
+    return ice if ice in ICE_LEVELS else None
+
+
+def settle(cup, event_id, speaker, prefix=""):
+    """新點、複製、修改之後重新判斷這杯的狀態；四樣都齊就回確認。
+
+    不在菜單、缺欄位：步驟 5 改成回 clarify（給點的人，一次問完缺的那幾樣）。
+    """
+    if cup.item_id is None and cup.rejected_item:
+        cup.status = "not_on_menu"
     elif cup.missing():
         cup.status = "missing"
-    state.cups.append(cup)
+    else:
+        cup.status = "ok"
     if cup.status == "ok":
-        return [Reply(to_event=event_id, user=speaker, text=describe(cup), kind="confirm")]
-    return []                                 # 不在菜單、缺欄位：步驟 5 改成回 clarify
+        return [Reply(to_event=event_id, user=speaker, text=prefix + describe(cup), kind="confirm")]
+    return []
 
 
 def describe(cup):
-    """確認訊息用：「Amy：四季春青茶 中杯 微糖 去冰 ×1，40 元」。"""
-    text = f"{cup.person}：{item_name(cup.item_id)} {size_name(cup.size)} {cup.sugar or '？'} {cup.ice or '？'} ×{cup.qty}"
+    """確認訊息用：「Amy：四季春青茶 中杯 微糖 去冰 ×1，40 元」。不在菜單的杯子用原文品名。"""
+    name = item_name(cup.item_id) if cup.item_id else (cup.rejected_item or "？")
+    text = f"{cup.person}：{name} {size_name(cup.size)} {cup.sugar or '？'} {cup.ice or '？'} ×{cup.qty}"
     price = line_price(cup.item_id, cup.size, cup.qty)
     return text + (f"，{price} 元" if price is not None else "")
 
