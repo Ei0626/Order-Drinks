@@ -10,12 +10,15 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
+import pytest  # noqa: E402
+
 import bot  # noqa: E402
 from adapters.fake import FakeASR, FakeMenu, FakeNLU, FakeNormalizer, FakeVision  # noqa: E402
 from contract import Event  # noqa: E402
+from contract.llm_cache import CacheMiss  # noqa: E402
 from core.logic import apply_ops, export_rows, summarize  # noqa: E402
 from core.types import GroupState, Op  # noqa: E402
-from ports import OP_FIELDS, Ports  # noqa: E402
+from ports import OP_FIELDS, PortUnavailable, Ports  # noqa: E402
 
 PORTS = Ports(nlu=FakeNLU(), menu=FakeMenu(), normalizer=FakeNormalizer(), asr=FakeASR(), vision=FakeVision())
 
@@ -139,6 +142,49 @@ def test_bot_重送和貼圖():
     s, sticker = bot.handle(Event(id="e02", ts="12:00:06", user="Kevin", type="sticker"), s)
     assert len(first) == 1 and again == [] and sticker == []
     assert len(bot.export_table(s)) == 1
+
+
+class TwoCupsNLU:
+    """一則點兩杯：第二杯查菜單時零件才出錯，測「套用到一半」的情況。"""
+
+    def parse(self, text, speaker, summary):
+        return [{"op": "add", "item": "四季春", "size": "M", "sugar": "微糖", "ice": "去冰"},
+                {"op": "add", "item": "珍奶", "size": "L", "sugar": "半糖", "ice": "少冰"}]
+
+
+class FlakyMenu:
+    """第二次以後才出錯（第一杯已經加進狀態了）。"""
+
+    def __init__(self, error):
+        self.calls, self.error = 0, error
+
+    def match_item(self, raw):
+        self.calls += 1
+        if self.calls >= 2:
+            raise self.error
+        return FakeMenu().match_item(raw)
+
+
+def test_bot_零件暫時不能用_整則不算_回系統忙(monkeypatch):
+    s = bot.new_state()
+    e = Event(id="e01", ts="12:00:05", user="Amy", type="text", text="四季春跟珍奶")
+    monkeypatch.setattr(bot, "_ports", dataclasses.replace(PORTS, nlu=TwoCupsNLU(),
+                                                           menu=FlakyMenu(PortUnavailable("429"))))
+    s, replies = bot.handle(e, s)
+    assert s.cups == [] and bot.export_table(s) == []          # 第一杯也退回：不會只記一半
+    assert [(r.kind, r.user, r.to_event, r.text) for r in replies] == [("other", "Amy", "e01", bot.BUSY)]
+    # Event.id 沒有記住：零件好了以後，LINE 重送同一則會再試一次
+    monkeypatch.setattr(bot, "_ports", dataclasses.replace(PORTS, nlu=TwoCupsNLU()))
+    s, replies = bot.handle(e, s)
+    assert [r.kind for r in replies] == ["confirm", "confirm"] and len(bot.export_table(s)) == 2
+
+
+def test_bot_CacheMiss_不能被接住(monkeypatch):
+    """score.py 要看到 CacheMiss 才會記成「跳過」；被當成系統忙的話會變成答錯。"""
+    monkeypatch.setattr(bot, "_ports", dataclasses.replace(PORTS, nlu=TwoCupsNLU(),
+                                                           menu=FlakyMenu(CacheMiss("abc"))))
+    with pytest.raises(CacheMiss):
+        bot.handle(Event(id="e01", ts="12:00:05", user="Amy", type="text", text="四季春跟珍奶"), bot.new_state())
 
 
 # ── 架構規則 ─────────────────────────────────────────────────────────────────

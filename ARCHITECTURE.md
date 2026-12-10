@@ -95,6 +95,10 @@ flowchart LR
 `cup` 是 None 就套用到他正被追問的 `#4`；`Normalizer` 確認寫法後 `#4` 變成 `ok`，回一則 `kind="confirm"`。
 如果 Ben 到「/結單」都沒回，`export_table()` 輸出 `Ben CH02 None None None`、金額 None、`status="待確認"`。
 
+**零件出錯時**（第 4 到 6 步任何一個零件丟 `PortUnavailable`，例如 Gemini 回 429）：`handle()` 把狀態退回這則訊息處理前
+（一則點兩杯、第二杯才出錯，第一杯也不留），回一則 `kind="other"` 的「系統暫時忙不過來，這則沒有記到，請等一下再傳一次。」。
+這個 `Event.id` 也不記，LINE 重送同一則時會再試一次。`CacheMiss` 不接，score.py 會記成「跳過」。
+
 ## 4. 你們自己定的介面（ports）
 
 正式的定義在 `ports.py`（每個 port 都有 docstring 和例子），這裡是摘要。
@@ -113,6 +117,11 @@ flowchart LR
 `item` 照抄原文，由核心用 `MenuMatcher` 換成菜單 id；`sugar`、`ice` 兩層都做：提示詞附換算表、要求直接輸出菜單寫法，
 漏網的口語再由 `Normalizer` 換，換不了就追問。核心收到操作後先用 `Op.from_dict` 擋掉不合規定的值，
 零件回了菜單外的 id 或寫法也會擋下。
+
+**「沒有」和「出錯」要分開**：回 `None`／`""` 只表示真的沒有，`match_item` 的 `None` 是菜單沒有（核心會記成不在菜單、請對方換），
+`transcribe`、`read_image` 的 `""` 是聽不出來、看不出來。零件暫時不能用（網路、額度、沒金鑰、模型載入失敗）一律丟
+`ports.PortUnavailable`（`raise PortUnavailable(...) from e`），不准用 `None`／`""` 代替，不然一次 429 就會把客人點的飲料記成「菜單沒有」。
+`CacheMiss` 照樣往外丟，不要包成 `PortUnavailable`。
 
 **加一個新零件**：
 
@@ -133,12 +142,16 @@ flowchart LR
 | `LINE_CHANNEL_SECRET` | 驗簽章 | `server.py`、`score.py` |
 | `LINE_CHANNEL_ACCESS_TOKEN` | 呼叫 LINE API | `server.py` |
 | `LINE_API_BASE`、`LINE_API_DATA_BASE` | LINE API 的網址；`server.py --test` 時自動改成模擬 LINE | `server.py` |
-| `GEMINI_API_KEY` | 雲端模型的金鑰（範本預設；用哪一家由 NLU 組員決定） | 雲端零件 |
+| `GEMINI_API_KEY` | Gemini 的金鑰（語音、照片、菜單挑選用 Gemini；NLU 用哪一家由 NLU 組員決定） | 雲端零件 |
+| `GEMINI_MODEL` | 語音、照片、菜單挑選（L2 第 4 步）用的模型，預設 `gemini-3.5-flash-lite`（`gemini-2.5-flash` 新帳號已經不能用） | `adapters/media_gemini.py`、`adapters/menu_pick_gemini.py` |
+| `NLU_MODEL` | NLU 用的模型，雲端、自架都讀這個，預設值由 NLU 零件自己定。**不讀 `GEMINI_MODEL`**：L5 換 NLU 的模型比較時，其他零件的快取不會跟著失效 | NLU 零件 |
 | `ORDER_BOT_NLU`、`ORDER_BOT_MENU`、`ORDER_BOT_NORMALIZER`、`ORDER_BOT_ASR`、`ORDER_BOT_VISION` | 每個 port 用哪個零件，不填就是 `fake` | `adapters/__init__.py` |
 | `ORDER_BOT_LLM_CACHE`、`ORDER_BOT_LLM_CACHE_FILE` | 模型回答的錄音／重播；`score.py --cache` 會自己設 | `contract/llm_cache.py` |
 
 - **Colab**：金鑰放左邊 🔑 Secrets，名稱是 `GITHUB_TOKEN`、`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`，再加上啟動器第一格 `MODEL_KEYS` 列的雲端金鑰。
 - **GitHub Actions**：不需要任何 Secret。CI 用 `--cache replay` 重播 `llm_cache.jsonl`，不呼叫模型。
+- **模型名稱在快取的 key 裡**：改了 `GEMINI_MODEL`、`NLU_MODEL`（或提示詞、解碼設定），就要用 `ORDER_BOT_LLM_CACHE=record` 重錄、再 commit `llm_cache.jsonl`，不然 CI 會全部跳過。
+  CI 沒有 `.env`，用的是零件裡寫的預設模型：要換模型就改預設值，不要只改自己的 `.env`。
 - **Windows 安裝套件要加 `-X utf8`**：`python -X utf8 -m pip install -r requirements.txt`。不加的話，pip 用 cp950 讀不了檔案裡的中文註解，會出現 `UnicodeDecodeError`。
 
 ## 6. 部署
