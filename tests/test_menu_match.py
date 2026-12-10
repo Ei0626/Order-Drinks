@@ -121,12 +121,14 @@ def test_pick_not_called_when_exact():
     assert menu_match.match("珍奶", pick=boom) == "CH02"
 
 
-@pytest.mark.expect_adapter_error
-def test_pick_error_is_none():
-    """LLM 出錯（網路、429、沒金鑰）：當成菜單沒有，不要讓例外丟到核心。"""
+def test_pick_error_raises_port_unavailable():
+    """LLM 出錯（網路、429、沒金鑰）：丟 PortUnavailable，不能當成菜單沒有（None）。"""
+    from ports import PortUnavailable
+
     def broken(name, cands):
         raise ConnectionError("429 Too Many Requests")
-    assert menu_match.match("黃金烏龍茶", pick=broken) is None
+    with pytest.raises(PortUnavailable):
+        menu_match.match("黃金烏龍茶", pick=broken)
 
 
 def test_pick_cache_miss_still_raises():

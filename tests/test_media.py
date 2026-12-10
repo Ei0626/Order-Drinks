@@ -20,6 +20,7 @@ os.environ.setdefault("ORDER_BOT_LLM_CACHE", "replay")
 os.environ.setdefault("ORDER_BOT_LLM_CACHE_FILE", str(ROOT / "llm_cache.jsonl"))
 
 from contract.llm_cache import CacheMiss  # noqa: E402
+from ports import PortUnavailable  # noqa: E402
 
 MAX_CER = 0.2
 DEV = next(p for p in (ROOT / "phase2" / "dev", ROOT / "tools" / "phase2" / "dev") if p.exists())
@@ -70,7 +71,7 @@ def cer(hyp, ref):
 
 def _need(name):
     """不是 replay 就會真的呼叫模型：先確認叫得起來，叫不起來就跳過。
-    （零件出錯會回 ""，不先檢查的話，沒金鑰會被當成「轉出來是空的」而失敗。）"""
+    （不先檢查的話，沒金鑰會丟 PortUnavailable，變成測試失敗，看不出是沒設定。）"""
     if os.environ["ORDER_BOT_LLM_CACHE"] == "replay":
         return
     if name == "gemini" and not os.environ.get("GEMINI_API_KEY"):   # media_gemini 匯入時已經讀過 .env
@@ -119,11 +120,19 @@ def _adapter(kind, name):
     return (_asr_adapters() if kind == "asr" else _image_adapters())[name]
 
 
-@pytest.mark.expect_adapter_error
 @pytest.mark.parametrize("kind, name", ALL)
-def test_error_returns_empty(kind, name, tmp_path):
-    """檔案不見、壞掉這類錯誤：照 ports 的約定回 ""，不要讓例外丟到核心。"""
-    assert _adapter(kind, name)(str(tmp_path / "不存在.m4a")) == ""
+def test_error_raises_port_unavailable(kind, name, tmp_path):
+    """檔案不見這類錯誤：丟 PortUnavailable，不能回 ""（那樣核心會當成沒有內容，點單默默不見）。"""
+    with pytest.raises(PortUnavailable):
+        _adapter(kind, name)(str(tmp_path / "不存在.m4a"))
+
+
+@pytest.mark.parametrize("kind, name", ALL)
+def test_empty_file_returns_empty(kind, name, tmp_path):
+    """空檔：真的沒有內容，回 ""，也不呼叫模型（replay 模式下不會 CacheMiss）。"""
+    path = tmp_path / "空的.m4a"
+    path.write_bytes(b"")
+    assert _adapter(kind, name)(str(path)) == ""
 
 
 @pytest.mark.parametrize("kind, name", ALL)

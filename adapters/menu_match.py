@@ -10,7 +10,8 @@
      對成別的品項。近音只拿來幫第 3 步排候選，要不要算數交給第 4 步的 LLM
   3. embedding（L22）：和字面相似度一起排出前幾名候選；沒設定 MENU_EMBED_MODEL 就只用字面
   4. LLM 從前幾名挑，或回答「都不是」：pick 由呼叫的人傳進來（見 menu_pick_gemini.py）；
-     沒傳就不挑、也不排候選（不呼叫任何模型），回 None。pick 出錯（網路、額度、沒金鑰）也當 None
+     沒傳就不挑、也不排候選（不呼叫任何模型），回 None。pick 出錯（網路、額度、沒金鑰）丟 PortUnavailable：
+     None 只表示菜單真的沒有，出錯當成 None 的話，核心會請客人換一杯其實有的飲料
 
 例子：
     match("珍奶ㄉ")     -> "CH02"   （1：去注音後是 aliases 的「珍奶」）
@@ -21,7 +22,6 @@
 """
 import difflib
 import json
-import logging
 import os
 import pathlib
 import re
@@ -31,8 +31,8 @@ from functools import lru_cache
 from typing import Callable, Optional
 
 from contract.llm_cache import CacheMiss, cached
+from ports import PortUnavailable
 
-log = logging.getLogger(__name__)
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 EMBED_MODEL = os.environ.get("MENU_EMBED_MODEL", "")        # 空的 = 不用 embedding
 TOP_K = 5
@@ -165,7 +165,7 @@ def lookup(name, pick: Optional[Callable] = None, k=TOP_K):
     pick(name, candidates) -> item_id | None：第 4 步，讓 LLM 從候選挑。
     它回傳不在候選裡的 id 也當成 None（不准發明品項）。
     沒傳 pick 就不排候選（candidates 是空的）：rules 零件一定不呼叫模型。
-    pick 丟出例外（網路、額度、沒金鑰）也當成 None，只有 CacheMiss 往外丟（score.py 要記成跳過）。
+    pick 丟出例外（網路、額度、沒金鑰）包成 PortUnavailable 往外丟；CacheMiss 原樣往外丟（score.py 要記成跳過）。
     """
     q = normalize(name)
     if not q:
@@ -184,9 +184,8 @@ def lookup(name, pick: Optional[Callable] = None, k=TOP_K):
             chosen = pick(name, cands)
         except CacheMiss:
             raise
-        except Exception:
-            log.exception("菜單比對第 4 步（LLM 挑選）失敗，「%s」當成菜單沒有", name)
-            chosen = None
+        except Exception as e:
+            raise PortUnavailable(f"菜單比對第 4 步（LLM 挑選）失敗：「{name}」") from e
         if chosen in {c.item_id for c in cands}:
             return MatchResult(chosen, "llm", cands)
     return MatchResult(None, "none", cands)

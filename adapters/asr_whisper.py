@@ -10,18 +10,17 @@
 - 呼叫包在 cached(["asr", 模型, 提示詞, 解碼設定, 檔案的 sha256])：CI 重播。
   改了 PROMPT 或 OPTIONS，key 就跟著變，要重錄（不會拿到舊提示詞的結果）。
 - 開 vad_filter：先切掉靜音再辨識，避免 Whisper 在靜音段把提示詞原樣吐出來。
-- 解不出聲音（空檔、壞檔）或出錯，照 ports 的約定回 ""；只有 CacheMiss 往外丟（score.py 記成跳過）。
+- 沒有聲音（空檔、一個 frame 都解不出來）回 ""；出錯（檔案不見、解碼失敗、模型載入失敗）
+  照 ports 的約定丟 PortUnavailable。CacheMiss 照樣往外丟（score.py 記成跳過）。
 """
 import hashlib
-import logging
 import os
 from functools import lru_cache
 
 from contract.llm_cache import CacheMiss, cached
+from ports import PortUnavailable
 
 from .zh_tw import to_traditional
-
-log = logging.getLogger(__name__)
 
 MODEL = os.environ.get("ASR_MODEL", "small")
 # 給 Whisper 一點提示：用繁體、這是飲料點單（它會比較會寫「微糖」「去冰」）
@@ -69,12 +68,13 @@ def _run(path):
 
 def transcribe(path):
     try:
+        if os.path.getsize(path) == 0:      # 空檔：真的沒有聲音，不是出錯
+            return ""
         text = cached(["asr", MODEL, PROMPT, OPTIONS, _sha256(path)], lambda: _run(path))
     except CacheMiss:
         raise
-    except Exception:
-        log.exception("Whisper 轉文字失敗（%s），當成聽不出來", path)
-        return ""
+    except Exception as e:
+        raise PortUnavailable(f"Whisper 轉文字失敗（{path}）") from e
     return to_traditional(text)
 
 
