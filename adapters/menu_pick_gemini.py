@@ -19,7 +19,7 @@ from contract.llm_cache import cached
 
 # score.py、pytest 不會幫忙讀 .env（只有 server.py 會）；已經設好的環境變數不會被蓋掉
 load_dotenv(pathlib.Path(__file__).resolve().parents[1] / ".env")
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")   # 2.5-flash 新帳號已經不能用
 
 PROMPT = """你在幫飲料店對菜單。客人說的品名是「{name}」（可能有錯字、簡稱、語音轉錯的字）。
 下面是菜單上最像的幾個品項：

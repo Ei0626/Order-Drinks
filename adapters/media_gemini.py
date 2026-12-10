@@ -28,7 +28,7 @@ from .zh_tw import to_traditional
 log = logging.getLogger(__name__)
 # score.py、pytest 不會幫忙讀 .env（只有 server.py 會）；已經設好的環境變數不會被蓋掉
 load_dotenv(pathlib.Path(__file__).resolve().parents[1] / ".env")
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")   # 2.5-flash 新帳號已經不能用
 
 ASR_PROMPT = "把這段語音逐字聽寫成繁體中文。只輸出聽到的內容，不要加任何說明。"
 IMAGE_PROMPT = ("把照片裡的手寫字逐字抄成繁體中文文字，一行照抄成一行。"
