@@ -75,7 +75,10 @@ def test_新點_一則好幾杯():
 
 def test_新點_缺欄位是待確認_不知道的留空():
     s = GroupState()
-    assert add(s, "Ben", "e03", item="珍奶") == []          # 步驟 5 才會回 clarify
+    replies = add(s, "Ben", "e03", item="珍奶")
+    assert [(r.kind, r.user, r.to_event) for r in replies] == [("clarify", "Ben", "e03")]
+    assert replies[0].text == ("Ben，珍珠奶茶還缺大小、甜度、冰塊：中杯還是大杯？"
+                               "甜度（全糖／不要太甜／少糖／半糖／微糖／無糖）？冰塊（正常冰／少冰／微冰／去冰／常溫／溫／熱）？")
     assert rows(s) == [{"person": "Ben", "item_id": "CH02", "size": None, "sugar": None, "ice": None,
                         "qty": 1, "price": None, "toppings": [], "status": "待確認"}]
 
@@ -88,7 +91,8 @@ def test_新點_知道大小就算得出金額():
 
 def test_新點_不在菜單就不進結單表():
     s = GroupState()
-    assert add(s, "Mia", "e12", item="美式咖啡", size="L", sugar="無糖", ice="去冰") == []
+    replies = add(s, "Mia", "e12", item="美式咖啡", size="L", sugar="無糖", ice="去冰")
+    assert [(r.kind, r.text) for r in replies] == [("clarify", "Mia，菜單上沒有「美式咖啡」，這杯要換別的嗎？")]
     assert rows(s) == []
     assert (s.cups[0].status, s.cups[0].rejected_item) == ("not_on_menu", "美式咖啡")
 
@@ -168,7 +172,7 @@ def test_複製_可以指定已取消的杯子_跟剛剛一樣():
 def test_複製_來源缺欄位_這杯也缺():
     s = GroupState()
     do(s, "Ben", "e01", {"op": "add", "item": "珍奶"})
-    assert do(s, "Ken", "e02", {"op": "copy"}) == []                # 步驟 5 會改成 clarify
+    assert [r.kind for r in do(s, "Ken", "e02", {"op": "copy"})] == ["clarify"]
     assert s.cups[-1].status == "missing"
 
 
@@ -194,7 +198,8 @@ def test_修改_只回答一部分_還是缺():
     """gold03 e05：只回答大小 → 還缺甜度、冰塊。"""
     s = GroupState()
     do(s, "Sara", "e04", {"op": "add", "item": "珍奶"})
-    assert do(s, "Sara", "e05", {"op": "modify", "size": "M"}) == []
+    replies = do(s, "Sara", "e05", {"op": "modify", "size": "M"})
+    assert [r.kind for r in replies] == ["clarify"] and "珍珠奶茶還缺甜度、冰塊：甜度（" in replies[0].text
     assert (s.cups[0].size, s.cups[0].missing()) == ("M", ["甜度", "冰塊"])
 
 
@@ -235,14 +240,17 @@ def test_修改_不在菜單的換成菜單上的():
 def test_修改_換成菜單沒有的_原本那杯不動():
     s = GroupState()
     do(s, "Amy", "e01", full())
-    assert do(s, "Amy", "e02", {"op": "modify", "item": "美式咖啡"}) == []
+    replies = do(s, "Amy", "e02", {"op": "modify", "item": "美式咖啡"})
+    assert [(r.kind, r.text) for r in replies] == [("clarify", "Amy，菜單上沒有「美式咖啡」，四季春青茶先不換。")]
     assert (s.cups[0].status, s.cups[0].item_id) == ("ok", "TE03")
 
 
 def test_修改_甜度換不成菜單寫法_不改():
     s = GroupState()
     do(s, "Amy", "e01", full())
-    assert do(s, "Amy", "e02", {"op": "modify", "sugar": "隨便"}) == []    # 沒改成，不說「改好了」
+    replies = do(s, "Amy", "e02", {"op": "modify", "sugar": "隨便"})     # 沒改成，不說「改好了」
+    assert [(r.kind, r.text) for r in replies] == [
+        ("clarify", "Amy，甜度「隨便」對不到菜單，先維持微糖；可以選全糖／不要太甜／少糖／半糖／微糖／無糖。")]
     assert s.cups[0].sugar == "微糖"
 
 
@@ -306,6 +314,73 @@ def test_權限_被擋的操作不影響同一則的其他操作():
     replies = do(s, "Ben", "e03", {"op": "cancel", "cup": 1}, {"op": "modify", "cup": 2, "size": "L"})
     assert [r.kind for r in replies] == ["confirm"]
     assert (s.cups[0].status, s.cups[1].size) == ("ok", "L")
+
+
+# ── 追問 ────────────────────────────────────────────────────────────────────
+def test_追問_清楚的訊息不問():
+    s = GroupState()
+    assert [r.kind for r in do(s, "Amy", "e01", full())] == ["confirm"]
+    assert [r.kind for r in do(s, "小陳", "e02", {"op": "copy"})] == ["confirm"]
+
+
+def test_追問_回答完就回確認_沒回答的到結單是待確認():
+    """gold03 e04／e05：波奶缺三樣 → 只回答大小 → 再問甜度冰塊 → 回答完確認。"""
+    s = GroupState()
+    assert [r.kind for r in do(s, "Sara", "e04", {"op": "add", "item": "珍奶"})] == ["clarify"]
+    assert [r.kind for r in do(s, "Sara", "e05", {"op": "modify", "size": "M"})] == ["clarify"]
+    assert rows(s)[0]["status"] == "待確認"
+    assert [r.kind for r in do(s, "Sara", "e06", {"op": "modify", "sugar": "微糖", "ice": "微冰"})] == ["confirm"]
+    assert rows(s)[0]["status"] == "ok"
+
+
+def test_追問_幫別人點_講清楚是誰那杯():
+    s = GroupState()
+    replies = do(s, "阿德", "e10", {"op": "add", "for_person": "小美", "item": "紅茶拿鐵", "size": "L"})
+    assert (replies[0].user, replies[0].kind) == ("阿德", "clarify")
+    assert replies[0].text.startswith("阿德，小美的紅茶拿鐵還缺甜度、冰塊：")
+
+
+def test_追問_沒說品項():
+    s = GroupState()
+    replies = do(s, "Ruby", "e01", {"op": "add", "size": "M", "sugar": "全糖", "ice": "正常冰"})
+    assert replies[0].text == "Ruby，這杯還缺品項：要喝哪一款？"
+    assert rows(s) == []                                             # 沒有品項的不進結單表（契約要 item_id）
+
+
+def test_追問_甜度對不到菜單_說原文再問():
+    s = GroupState()
+    replies = do(s, "Amy", "e15", full(sugar="三分糖"))              # 假零件只認菜單寫法
+    assert replies[0].kind == "clarify"
+    assert replies[0].text.startswith("Amy，甜度「三分糖」對不到菜單。四季春青茶還缺甜度：甜度（全糖")
+
+
+def test_追問_換了還是不在菜單_再問一次():
+    s = GroupState()
+    do(s, "Mia", "e12", full(item="美式咖啡"))
+    replies = do(s, "Mia", "e13", {"op": "modify", "item": "拿鐵咖啡"})
+    assert replies[0].text == "Mia，菜單上沒有「拿鐵咖啡」，這杯要換別的嗎？"
+    assert s.cups[0].rejected_item == "拿鐵咖啡"
+
+
+def test_回覆_同一則給同一個人的合成一則():
+    s = GroupState()
+    replies = do(s, "Hank", "e08", full(), {"op": "add", "item": "珍奶"}, {"op": "add", "item": "奶綠"})
+    assert [r.kind for r in replies] == ["confirm", "clarify"]
+    assert len(replies[1].text.splitlines()) == 2                    # 兩杯的追問各一行
+
+
+def test_回覆_照片很多杯也不超過LINE的5則():
+    s = GroupState()
+    ops = [full(for_person=f"同事{i}") for i in range(4)] + [{"op": "add", "for_person": f"同事{i}", "item": "珍奶"}
+                                                            for i in range(4, 8)]
+    replies = do(s, "小林", "e07", *ops)
+    assert [r.kind for r in replies] == ["confirm", "clarify"] and len(s.cups) == 8
+
+
+def test_bot_範例的珍奶要追問():
+    """contract/bot_api.py 的範例：e03 Ben「珍奶」→ Reply(kind="clarify", user="Ben")。"""
+    s, replies = bot.handle(Event(id="e03", ts="12:03:00", user="Ben", type="text", text="珍奶"), bot.new_state())
+    assert [(r.kind, r.user, r.to_event) for r in replies] == [("clarify", "Ben", "e03")]
 
 
 # ── 狀態摘要 ─────────────────────────────────────────────────────────────────
@@ -438,7 +513,7 @@ def test_bot_零件暫時不能用_整則不算_回系統忙(monkeypatch):
     # Event.id 沒有記住：零件好了以後，LINE 重送同一則會再試一次
     monkeypatch.setattr(bot, "_ports", dataclasses.replace(PORTS, nlu=TwoCupsNLU()))
     s, replies = bot.handle(e, s)
-    assert [r.kind for r in replies] == ["confirm", "confirm"] and len(bot.export_table(s)) == 2
+    assert [r.kind for r in replies] == ["confirm"] and len(bot.export_table(s)) == 2      # 兩杯的確認合成一則
 
 
 def test_bot_CacheMiss_不能被接住(monkeypatch):

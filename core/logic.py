@@ -3,17 +3,22 @@
 這個資料夾不能 import 任何模型或 LINE 的套件（tests/test_core.py 會檢查）。
 需要外部零件（菜單比對、甜度冰塊正規化）時，用參數傳進來的 ports。
 
-目前的範圍：add／copy／modify／cancel 和權限檢查（docs/phase2-guide.md 步驟 4-2）；/結單 的摘要（步驟 8）。
-追問（clarify）是步驟 5：現在缺欄位、不在菜單都還不回話。結單後不收由 bot.handle() 的關卡擋。
+範圍：add／copy／modify／cancel 和權限檢查（docs/phase2-guide.md 步驟 4-2）、追問（步驟 5）、
+/結單 的摘要（步驟 8）。結單後不收由 bot.handle() 的關卡擋。
 
 權限（需求第 2 節「改、取消」）：只有這杯的主人（person）或點的人（orderer）能改、能取消。
 權限不對、編號不存在、找不到杯子 → 忽略這個操作，表格不動，也不回話；同一則的其他操作照常套用。
+
+追問（需求第 2 節「缺了就問」「不在菜單」）：新點、複製、修改之後，這杯還缺品項、大小、甜度、冰塊，
+或品項不在菜單、說的寫法對不到菜單 → 回 kind="clarify" 給發話者，一次問完缺的那幾樣；不缺了就回確認。
+清楚的訊息不問（precision）；回答追問是 modify，cup=None 會找到他正被追問的那杯。
 """
 import logging
 
 from contract import OrderLine, Reply
 
-from core.menu import ICE_LEVELS, ITEMS, SUGAR_LEVELS, item_name, line_price, size_name
+from core.menu import (ICE_CHOICES, ICE_LEVELS, ITEMS, SUGAR_CHOICES, SUGAR_LEVELS, item_name, line_price,
+                       size_name)
 from core.types import Cup, Op
 
 log = logging.getLogger(__name__)
@@ -28,7 +33,22 @@ def apply_ops(state, ops, speaker, event_id, ports):
         op = raw if isinstance(raw, Op) else Op.from_dict(raw)
         if op.op in handlers:                 # none 本來就不改任何東西
             replies += handlers[op.op](state, op, speaker, event_id, ports)
-    return replies
+    return merge_replies(replies)
+
+
+def merge_replies(replies):
+    """給同一個人、同一種 kind 的回覆合成一則（換行分開）。
+
+    LINE 一次最多回 5 則，一張照片可能有六七杯；合起來群組裡也比較不洗版。
+    """
+    merged = {}
+    for r in replies:
+        key = (r.user, r.kind)
+        if key in merged:
+            merged[key].text += "\n" + r.text
+        else:
+            merged[key] = Reply(to_event=r.to_event, user=r.user, text=r.text, kind=r.kind)
+    return list(merged.values())
 
 
 def add_cup(state, op, speaker, event_id, ports):
@@ -37,18 +57,11 @@ def add_cup(state, op, speaker, event_id, ports):
         id=state.next_cup_id(),
         person=op.for_person or speaker,      # 「幫小美點」→ 這杯是小美的
         orderer=speaker,                      # 點的人永遠是發話者：權限檢查用
-        size=op.size,
-        sugar=to_sugar(op.sugar, ports),
-        ice=to_ice(op.ice, ports),
-        qty=op.qty or 1,
         event_id=event_id,
     )
-    if op.item:
-        cup.item_id = to_item(op.item, ports)
-        if cup.item_id is None:               # 有說品項，但菜單上沒有
-            cup.rejected_item = op.item
+    rejected = apply_fields(cup, op, ports)
     state.cups.append(cup)
-    return settle(cup, event_id, speaker)
+    return settle(cup, event_id, speaker, rejected=rejected)
 
 
 def copy_cup(state, op, speaker, event_id, ports):
@@ -77,19 +90,28 @@ def copy_cup(state, op, speaker, event_id, ports):
 def modify_cup(state, op, speaker, event_id, ports):
     """改單，也用來回答追問（ARCHITECTURE.md 第 4 節）：只改有給值的欄位。
 
-    品項換成菜單沒有的：原本對到菜單的杯子不動（先不要把好好的一杯弄壞），原本就不在菜單的記下新的原文。
-    甜度、冰塊換不成菜單寫法：不改（原本是空的就繼續空著，步驟 5 會追問）。
+    換不成菜單上的（品項不在菜單、甜度冰塊對不到寫法）：那一欄不改，回 clarify 說哪裡對不到。
     """
     cup = target_cup(state, op, speaker)
     if cup is None:
         return []
-    rejected = False                          # 有說要改、但換不成菜單上的東西
+    rejected = apply_fields(cup, op, ports)
+    return settle(cup, event_id, speaker, prefix="改好了，", rejected=rejected)
+
+
+def apply_fields(cup, op, ports):
+    """把操作裡有給值的欄位寫進這杯（新點、修改共用）；回傳換不成菜單上的 [(欄位, 原文)]。
+
+    品項對不到菜單：已經有品項的杯子不動（先不要把好好的一杯弄壞），還沒有品項的記下原文（不在菜單）。
+    甜度、冰塊對不到菜單寫法：那一欄不改。
+    """
+    rejected = []
     if op.item:
         item_id = to_item(op.item, ports)
         if item_id is not None:
             cup.item_id, cup.rejected_item = item_id, None
         else:
-            rejected = True
+            rejected.append(("item", op.item))
             if cup.item_id is None:
                 cup.rejected_item = op.item
     if op.size:
@@ -100,11 +122,10 @@ def modify_cup(state, op, speaker, event_id, ports):
             if value:
                 setattr(cup, field, value)
             else:
-                rejected = True
+                rejected.append((field, raw))
     if op.qty:
         cup.qty = op.qty
-    replies = settle(cup, event_id, speaker, prefix="改好了，")
-    return [] if rejected else replies        # 沒改成還說「改好了」會誤導：步驟 5 改成 clarify
+    return rejected
 
 
 def cancel_cup(state, op, speaker, event_id, ports):
@@ -163,10 +184,11 @@ def to_ice(raw, ports):
     return ice if ice in ICE_LEVELS else None
 
 
-def settle(cup, event_id, speaker, prefix=""):
-    """新點、複製、修改之後重新判斷這杯的狀態；四樣都齊就回確認。
+def settle(cup, event_id, speaker, prefix="", rejected=()):
+    """新點、複製、修改之後重新判斷這杯的狀態，決定回確認還是追問。
 
-    不在菜單、缺欄位：步驟 5 改成回 clarify（給點的人，一次問完缺的那幾樣）。
+    四樣都齊、這次說的都對得到菜單 → confirm；否則 → clarify 給發話者，一次問完。
+    rejected：這次有說、但換不成菜單上的 [(欄位, 原文)]（apply_fields 回的）。
     """
     if cup.item_id is None and cup.rejected_item:
         cup.status = "not_on_menu"
@@ -174,9 +196,45 @@ def settle(cup, event_id, speaker, prefix=""):
         cup.status = "missing"
     else:
         cup.status = "ok"
-    if cup.status == "ok":
+    if cup.status == "ok" and not rejected:
         return [Reply(to_event=event_id, user=speaker, text=prefix + describe(cup), kind="confirm")]
-    return []
+    return [Reply(to_event=event_id, user=speaker, text=clarify_text(cup, speaker, rejected), kind="clarify")]
+
+
+QUESTIONS = {
+    "品項": "要喝哪一款？",
+    "大小": "中杯還是大杯？",
+    "甜度": f"甜度（{'／'.join(SUGAR_CHOICES)}）？",
+    "冰塊": f"冰塊（{'／'.join(ICE_CHOICES)}）？",
+}
+FIELD_NAMES = {"sugar": ("甜度", SUGAR_CHOICES), "ice": ("冰塊", ICE_CHOICES)}
+
+
+def clarify_text(cup, speaker, rejected=()):
+    """追問的句子：先說哪裡對不到菜單，再一次問完缺的那幾樣。
+
+    「Ben，珍珠奶茶還缺大小、甜度、冰塊：中杯還是大杯？甜度（全糖／…）？冰塊（正常冰／…）？」
+    「Mia，菜單上沒有「美式咖啡」，要換別的嗎？」
+    """
+    whose = "" if cup.person == speaker else f"{cup.person}的"      # 幫別人點的：講清楚是誰那杯
+    parts = []
+    for field, raw in rejected:
+        if field == "item" and cup.item_id:              # 原本那杯對得到菜單：不動，告訴他
+            parts.append(f"菜單上沒有「{raw}」，{whose}{item_name(cup.item_id)}先不換。")
+        elif field in FIELD_NAMES:
+            label, choices = FIELD_NAMES[field]
+            kept = getattr(cup, field)
+            if kept:                                     # 原本有值：沒改，講清楚還是什麼，再列選項
+                parts.append(f"{label}「{raw}」對不到菜單，先維持{kept}；可以選{'／'.join(choices)}。")
+            else:                                        # 原本就空著：下面問缺的時候會列選項
+                parts.append(f"{label}「{raw}」對不到菜單。")
+    if cup.status == "not_on_menu":
+        parts.append(f"菜單上沒有「{cup.rejected_item}」，{whose}這杯要換別的嗎？")
+    elif cup.status == "missing":
+        missing = cup.missing()
+        name = item_name(cup.item_id) if cup.item_id else "這杯"
+        parts.append(f"{whose}{name}還缺{'、'.join(missing)}：" + "".join(QUESTIONS[m] for m in missing))
+    return f"{speaker}，" + "".join(parts)
 
 
 def describe(cup):
