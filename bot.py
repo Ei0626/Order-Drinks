@@ -8,7 +8,7 @@
 一則訊息的路線（ARCHITECTURE.md 第 3 節第 4、5 步）：
     四道程式關卡，都不呼叫模型：重送？ → 貼圖？ → 已經結單？ → 「/結單」？
     → 語音、照片先轉成文字 → NLU 回操作 → 核心套用操作、回覆
-每個 port 用哪個零件由環境變數 ORDER_BOT_<PORT> 決定，預設全部是假零件（adapters/__init__.py）。
+每個 port 用哪個零件由環境變數 ORDER_BOT_<PORT> 決定，沒設就用真零件（adapters/__init__.py 的 DEFAULTS）。
 
 零件暫時不能用（丟 ports.PortUnavailable）：這則整個不算，狀態退回處理前，回一則「系統忙」。
 """

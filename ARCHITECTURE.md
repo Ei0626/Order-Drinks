@@ -160,7 +160,7 @@ flowchart LR
 | `GEMINI_API_KEY` | Gemini 的金鑰（語音、照片、菜單挑選用 Gemini；NLU 用哪一家由 NLU 組員決定） | 雲端零件 |
 | `GEMINI_MODEL` | 語音、照片、菜單挑選（L2 第 4 步）用的模型，預設 `gemini-3.5-flash-lite`（`gemini-2.5-flash` 新帳號已經不能用） | `adapters/media_gemini.py`、`adapters/menu_pick_gemini.py` |
 | `NLU_MODEL` | NLU 用的模型，雲端、自架都讀這個，預設值由 NLU 零件自己定。**不讀 `GEMINI_MODEL`**：L5 換 NLU 的模型比較時，其他零件的快取不會跟著失效 | NLU 零件 |
-| `ORDER_BOT_NLU`、`ORDER_BOT_MENU`、`ORDER_BOT_NORMALIZER`、`ORDER_BOT_ASR`、`ORDER_BOT_VISION` | 每個 port 用哪個零件，不填就是 `fake` | `adapters/__init__.py` |
+| `ORDER_BOT_NLU`、`ORDER_BOT_MENU`、`ORDER_BOT_NORMALIZER`、`ORDER_BOT_ASR`、`ORDER_BOT_VISION` | 每個 port 用哪個零件，不填就用真零件（`cloud`、`gemini`、`whisper`、`gemini`；normalizer 是 `fake`），全部設 `fake` 就不呼叫模型 | `adapters/__init__.py` 的 `DEFAULTS` |
 | `ORDER_BOT_LLM_CACHE`、`ORDER_BOT_LLM_CACHE_FILE` | 模型回答的錄音／重播；`score.py --cache` 會自己設 | `contract/llm_cache.py` |
 
 - **Colab**：金鑰放左邊 🔑 Secrets，名稱是 `GITHUB_TOKEN`、`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`，再加上啟動器第一格 `MODEL_KEYS` 列的雲端金鑰。

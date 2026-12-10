@@ -120,12 +120,20 @@ def test_vision_回傳文字(name):
 
 
 # ── 登記處 ────────────────────────────────────────────────────────────────────
-def test_build_ports_預設全部是假零件(monkeypatch):
+def test_build_ports_預設是真零件(monkeypatch):
+    """沒設 ORDER_BOT_*：用 DEFAULTS 的真零件（建立零件不會呼叫模型）。"""
     for port in adapters.REGISTRY:
         monkeypatch.delenv(f"ORDER_BOT_{port.upper()}", raising=False)
     ports = adapters.build_ports()
-    assert type(ports.nlu).__name__ == "FakeNLU"
-    assert ports.menu.match_item("四季春青茶") == "TE03"
+    assert [type(p).__name__ for p in (ports.nlu, ports.menu, ports.asr, ports.vision)] == \
+        ["CloudNLU", "MenuMatch", "WhisperASR", "GeminiVision"]
+    assert ports.menu.match_item("四季春青茶") == "TE03"      # 完全一樣：第 1 步就對到，不問 LLM
+
+
+def test_build_ports_設成fake就全部是假零件(monkeypatch):
+    for port in adapters.REGISTRY:
+        monkeypatch.setenv(f"ORDER_BOT_{port.upper()}", "fake")
+    assert type(adapters.build_ports().nlu).__name__ == "FakeNLU"
 
 
 def test_build_不認識的零件名稱會說可以用哪些():
