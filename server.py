@@ -88,35 +88,84 @@ names = {}                      # userId → 顯示名稱（查過就記住）
 # ── LINE port：所有和 LINE 說話的地方都在這四個函式 ──────────────────────────
 def call_line(url, body=None, headers=None):
     h = {"Authorization": f"Bearer {TOKEN}", **(headers or {})}
-    data = None
+    data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+    if data is not None:
+        h.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=h)
+    with urllib.request.urlopen(req, timeout=8) as res:
+        raw = res.read()
+    return json.loads(raw.decode("utf-8")) if raw else {}
 
 
 def line_reply(reply_token, replies):
     """把 bot 的 Reply 送回群組。一次最多 5 則；X-Order-Bot-Kind 告訴 score.py 每則是什麼。"""
+    if not reply_token or not replies:
+        return
+    replies = list(replies)[:5]
+    messages = [{"type": "text", "text": str(get(r, "text"))} for r in replies]
+    kinds = ",".join(str(get(r, "kind") or "other") for r in replies)
+    call_line(f"{API}/v2/bot/message/reply", {
+        "replyToken": reply_token, "messages": messages,
+    }, {"X-Order-Bot-Kind": kinds})
 
 def line_name(source):
     """查這個人在群組裡的顯示名稱；查不到就用 userId。"""
+    user_id = source.get("userId", "")
+    if user_id in names:
+        return names[user_id]
+    group_id = source.get("groupId") or source.get("roomId")
+    try:
+        if group_id and source.get("groupId"):
+            path = f"/v2/bot/group/{group_id}/member/{user_id}"
+        elif group_id:
+            path = f"/v2/bot/room/{group_id}/member/{user_id}"
+        else:
+            path = f"/v2/bot/profile/{user_id}"
+        display_name = call_line(f"{API}{path}").get("displayName") or user_id
+    except Exception:
+        display_name = user_id
+    names[user_id] = display_name
+    return display_name
 
 
 def line_content(message_id, suffix):
     """下載語音或照片，回傳檔案路徑（Event.file）。"""
+    req = urllib.request.Request(
+        f"{DATA}/v2/bot/message/{message_id}/content",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    with urllib.request.urlopen(req, timeout=8) as res:
+        content = res.read()
+    path = MEDIA / f"{message_id}{suffix}"
+    path.write_bytes(content)
+    return str(path)
 
 def to_row(x):
     """把 bot.export_table() 的一列轉成 dict，給 /table 回傳。"""
-    return {
-        "user": x.user,
-        "name": names.get(x.user, x.user),
-        "text": x.text,
-        "ts": x.ts.astimezone(TAIPEI).isoformat(),
-        "kind": x.kind,
-    }
+    fields = ("person", "item_id", "size", "sugar", "ice", "qty", "price", "toppings", "status")
+    return {field: get(x, field) for field in fields}
 
 # ── 轉換：LINE 的格式 ⇄ 契約的格式 ─────────────────────────────────────────
 def get(obj, name):
     """Reply／OrderLine 可以是 dataclass，也可以是 dict。"""
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name)
 
 def to_event(e):
     """把 LINE 的訊息事件轉成契約的 Event。"""
+    msg = e["message"]
+    source = e.get("source", {})
+    msg_type = msg["type"]
+    stamp = datetime.datetime.fromtimestamp(e.get("timestamp", 0) / 1000, TAIPEI)
+    text = msg.get("text") if msg_type == "text" else None
+    file = None
+    if msg_type in ("audio", "image"):
+        suffix = ".m4a" if msg_type == "audio" else ".jpg"
+        file = line_content(msg["id"], suffix)
+    return Event(
+        id=e.get("webhookEventId") or msg.get("id", ""),
+        ts=stamp.strftime("%H:%M:%S"),
+        user=line_name(source), type=msg_type, text=text, file=file,
+    )
 
 # ── HTTP 伺服器：三個網址（contract/webhook.md §2）──────────────────────────
 class Handler(http.server.BaseHTTPRequestHandler):
