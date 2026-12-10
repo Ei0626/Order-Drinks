@@ -9,6 +9,9 @@
 python-dotenv==1.2.2      # server.py 用 load_dotenv() 讀 .env
 opencc-python-reimplemented==0.1.7   # adapters/menu_match.py、zh_tw.py：簡轉繁
 pypinyin==0.55.0                     # adapters/menu_match.py：同音、近音
-google-genai==3.9.0                  # adapters/media_gemini.py、menu_pick_gemini.py：雲端語音、照片、挑菜單
+google-genai==3.9.0                  # adapters/media_gemini.py、menu_pick_gemini.py、nlu_cloud.py：雲端語音、照片、挑菜單、讀人話
+transformers==5.27.0                 # adapters/nlu_local.py：自架讀人話（L7，Colab T4；torch 用 Colab 內建的）
+bitsandbytes==0.50.2                 # adapters/nlu_local.py：4-bit 量化
+accelerate==1.16.0                   # adapters/nlu_local.py：device_map="auto"
 faster-whisper==1.2.1                # adapters/asr_whisper.py：自架語音（L7）
 av==18.1.1                           # adapters/asr_whisper.py：解 m4a（19.x 要 Python 3.12，我們用 3.11）
