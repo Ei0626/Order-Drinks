@@ -1,42 +1,180 @@
 # 架構（第 0 週交，之後要改先在群組講、全組同意）
 
-> 範本：每一節都要填。寫給「下禮拜才加入的組員」看：看完就知道東西在哪、怎麼接。
+> 寫給下禮拜才加入的組員：看完就知道東西在哪、一則訊息怎麼走、你的零件要接在哪裡。
+> 要做到什麼看 `docs/phase2-requirements.md`；外面的介面看 `tools/contract/`（不能改）。
 
 ## 1. 模組圖
 
-<!-- 畫出：輸入接頭（LINE webhook、score.py 重播…）→ 核心 handle() → 你們的 port → 零件（雲端 LLM、自架 LLM、ASR…）。
-     可以用 Mermaid，GitHub 會畫出來： -->
 ```mermaid
 flowchart LR
-  LINE[LINE webhook 接頭] --> core[核心 handle]
-  replay[score.py 重播] --> core
-  core --> nlu[NLU port] --> cloud[雲端 LLM 零件]
-  nlu --> local[自架 LLM 零件]
-  core --> menu[菜單比對 port]
-  core --> asr[ASR port]
+  subgraph input["輸入接頭"]
+    line["LINE webhook<br/>server.py"]
+    replay["score.py 重播<br/>（direct 模式）"]
+  end
+  subgraph corebox["核心：不認識 LINE，也不認識模型"]
+    bot["bot.py<br/>new_state / handle / export_table"]
+    core["core/<br/>狀態、規則、權限、金額、回覆模板"]
+  end
+  subgraph portbox["ports.py：核心呼叫零件的介面"]
+    nlu["NLU<br/>訊息 → 操作"]
+    menu["MenuMatcher<br/>品名 → 菜單 id"]
+    norm["Normalizer<br/>甜度、冰塊 → 菜單寫法"]
+    asr["ASR<br/>語音 → 文字"]
+    vision["Vision<br/>照片 → 文字"]
+  end
+  subgraph adapterbox["adapters/：零件，用 ORDER_BOT_* 環境變數選"]
+    fake["fake.py<br/>假零件（現在全部用這個）"]
+    cloud["nlu_cloud.py（待做）<br/>雲端 LLM"]
+    local["nlu_local.py（待做）<br/>Colab T4 自架"]
+    others["menu_*、asr_*、vision_*（待做）"]
+  end
+  line --> bot
+  replay --> bot
+  bot --> core
+  core --> nlu
+  core --> menu
+  core --> norm
+  core --> asr
+  core --> vision
+  nlu --> fake
+  nlu --> cloud
+  nlu --> local
+  menu --> others
+  asr --> others
+  vision --> others
 ```
+
+- **核心**只做一件事：收到一個 `Event`，更新狀態、決定回什麼。它不 import LINE 或任何模型的套件。
+- **score.py 和 LINE 呼叫同一個 `handle()`**：score.py 的分數就是 LINE 上的表現。
+- **L5 比較雲端和自架時只換 NLU 零件**（`ORDER_BOT_NLU=cloud` 或 `local`），其他都一樣，比較才公平。
+- 目前完成的（`docs/phase2-guide.md` 步驟 1、2）：`server.py`（`--smoke` 必過 7/7、之後要過 2/2）、`ports.py`、
+  假零件、`core/types.py`、核心只會「新點」、`bot.py` 接線；開發集總分 2.9（direct 和 webhook 模式一樣）。
+  其他操作（步驟 4）、追問（步驟 5）、/結單 摘要（步驟 8）還沒做。
+
+| 檔案 | 內容 |
+|---|---|
+| `core/types.py` | `Cup`（一杯）、`GroupState`（一個群組的狀態）、`Op`（NLU 回的操作，`Op.from_dict` 把不合規定的值擋掉） |
+| `core/logic.py` | `apply_ops` 套用操作、`summarize` 給 NLU 的狀態摘要、`export_rows` 結單表 |
+| `core/menu.py` | 品名、大小的中文、單價；金額只在這裡算 |
+| `bot.py` | 只接線：重送跳過 → 語音照片轉文字 → NLU → 核心 |
 
 ## 2. 誰負責哪個模組
 
 | 模組 | 檔案 | 負責人 | 備援 |
 |---|---|---|---|
-| 核心＋狀態 | `core/` | | |
-| NLU（雲端、自架） | `adapters/nlu_*.py` | | |
-| 菜單比對、ASR、照片 | `adapters/` | | |
-| LINE 接頭、評估、L5 | `server.py`、`reports/` | | |
+| 核心＋整合（`dev` 保持綠的、截止前合併進 `main`） | `bot.py`、`core/`、`ports.py` | | |
+| NLU（雲端、自架）＋L7 | `adapters/nlu_*.py`、`llm_cache.jsonl` | | |
+| 菜單比對、語音、照片 | `adapters/menu_*.py`、`adapters/asr_*.py`、`adapters/vision_*.py` | | |
+| LINE 接頭、部署、評估、L5 備忘錄 | `server.py`、`colab_launcher.ipynb`、`reports/` | | |
+
+甜度、冰塊正規化（`Normalizer`）由誰負責還沒定。
 
 ## 3. 一則訊息走過哪些地方
 
-<!-- 用「Ben：珍奶」走一遍：哪個函式收到、呼叫哪個 port、state 怎麼變、回了哪一則 Reply（kind 是什麼）。 -->
+用開發集 chat01 的 e06「Ben：珍奶」走一遍。第 1–3 步和第 8 步是 `server.py`；第 4–7 步是 `bot.py` 和 `core/`。
+還沒做的部分標在括號裡（對應 `docs/phase2-guide.md` 的步驟），做好後把括號拿掉。
+
+1. LINE 把 webhook POST 到 `/callback`。`server.py` 用 `LINE_CHANNEL_SECRET` 驗 `X-Line-Signature`，不對就回 400、不處理。
+2. `to_event()` 把 LINE 的格式轉成契約的 `Event`：
+   `Event(id=<webhookEventId>, ts="11:23:30", user="Ben", type="text", text="珍奶")`。
+   名字用 `line_name()` 向 LINE 查；語音、照片會先用 `line_content()` 下載，`Event.file` 是本機路徑。
+3. 用 `groupId` 取出這個群組的 state，呼叫 `bot.handle(event, state)`。
+   score.py 的 direct 模式從這一步開始：直接呼叫 `handle()`，不經過 `server.py`。
+4. `bot.handle()` 先過四道程式關卡，都不呼叫模型：這個 `Event.id` 處理過了嗎（LINE 重送）？是貼圖嗎？
+   已經結單了嗎（步驟 4）？是「/結單」嗎（步驟 8）？都不是，才往下走。
+   語音、照片在這裡先呼叫 `asr.transcribe()`、`vision.read_image()` 轉成文字。
+5. 核心產生狀態摘要（每杯有 `#編號`），呼叫 NLU：
+   `nlu.parse("珍奶", "Ben", 摘要)` → `[{"op": "add", "item": "珍奶", "size": None, "sugar": None, "ice": None, "qty": 1}]`
+6. 核心檢查並套用操作：`menu.match_item("珍奶")` → `"CH02"`；大小、甜度、冰塊都是 None，
+   所以新增一杯 `#4`：`person="Ben"`、`orderer="Ben"`、`item_id="CH02"`、狀態 `missing`（正在追問）。
+7. 核心用模板產生回覆（步驟 5；現在缺欄位還不會回）：
+   `Reply(to_event="e06", user="Ben", text="Ben，珍珠奶茶要中杯還是大杯？甜度、冰塊呢？", kind="clarify")`。
+8. `line_reply()` 用 reply API 送出，標頭帶 `X-Order-Bot-Kind: clarify`，送完才回 HTTP 200。整個過程要在 10 秒內。
+
+接下來 e07 Ben 回「大杯半糖 少冰」（步驟 4、5）：NLU 回 `{"op": "modify", "cup": None, "size": "L", "sugar": "半糖", "ice": "少冰"}`，
+`cup` 是 None 就套用到他正被追問的 `#4`；`Normalizer` 確認寫法後 `#4` 變成 `ok`，回一則 `kind="confirm"`。
+如果 Ben 到「/結單」都沒回，`export_table()` 輸出 `Ben CH02 None None None`、金額 None、`status="待確認"`。
 
 ## 4. 你們自己定的介面（ports）
 
-<!-- 每個 port：函式簽名、輸入一個例子、輸出一個例子。和 ports.py 的 docstring 一致。 -->
+正式的定義在 `ports.py`（每個 port 都有 docstring 和例子），這裡是摘要。
+
+| port | 函式 | 例子 | 現有零件 |
+|---|---|---|---|
+| `NLU` | `parse(text, speaker, summary) -> list[dict]` | `parse("+1", "小陳", 摘要)` → `[{"op": "copy", "from_cup": None, "qty": 1}]` | `fake` |
+| `MenuMatcher` | `match_item(raw) -> str \| None` | `match_item("四級春青茶")` → `"TE03"`；`match_item("美式咖啡")` → `None` | `fake`（只認一字不差的品名、別名） |
+| `Normalizer` | `normalize_sugar(raw)`、`normalize_ice(raw) -> str \| None` | `normalize_sugar("三分糖")` → `"微糖"`；`normalize_ice("熱的")` → `"熱"` | `fake`（只認菜單寫法） |
+| `ASR` | `transcribe(path) -> str` | `.../chat01_e05.m4a` → `"我要一杯大杯的黃金烏龍，半糖，少冰"` | `fake`（回 `""`） |
+| `Vision` | `read_image(path) -> str` | 手寫清單 → `"小林 柚子綠 大杯 少糖 少冰\n…"`（一行一杯） | `fake`（回 `""`） |
+
+**NLU 回傳的操作**：每個操作是一個 dict，`op` 是 `add`、`copy`、`modify`、`cancel`、`none` 之一；
+可以有的欄位是 `for_person`、`item`、`size`、`sugar`、`ice`、`qty`、`cup`、`from_cup`（各欄位的意思見 `ports.py` 的 `OP_FIELDS`）。
+訊息沒提到的欄位填 None，不准猜。回答追問也用 `modify`，不另設一種操作。
+`item` 照抄原文，由核心用 `MenuMatcher` 換成菜單 id；`sugar`、`ice` 兩層都做：提示詞附換算表、要求直接輸出菜單寫法，
+漏網的口語再由 `Normalizer` 換，換不了就追問。核心收到操作後先用 `Op.from_dict` 擋掉不合規定的值，
+零件回了菜單外的 id 或寫法也會擋下。
+
+**加一個新零件**：
+
+1. 在 `adapters/` 寫一個類別，實作對應 port 的方法。
+2. 在 `adapters/__init__.py` 的 `REGISTRY` 登記一個名字，例如 `"nlu": {"fake": …, "cloud": …}`。
+3. 跑 `python -m pytest -q tests`：`tests/test_ports.py` 會自動拿同一組測試測它（格式、不准發明品項、只回菜單寫法）。
+4. 呼叫模型的地方都用 `contract.llm_cache.cached()` 包起來；`torch`、雲端 SDK 在函式裡面才 import。
+
+`ports.py` 和 `core/types.py` 是全組的契約：要改，先在群組講、全組同意才合併，合併訊息寫清楚改了什麼。
 
 ## 5. 設定和金鑰
 
-<!-- 哪些值從 .env 讀；.env.example 在哪；金鑰放 Colab Secrets／GitHub Secrets 的哪個名字。 -->
+全部從環境變數讀，筆電上寫在 repo 最上層的 `.env`（從 `.env.example` 複製再填）。**`.env` 不進 git**；金鑰不小心 commit 了，要馬上到後台作廢重發。
+
+| 名稱 | 用途 | 誰讀 |
+|---|---|---|
+| `PORT`、`WEBHOOK_URL` | 伺服器聽的 port、LINE 送訊息來的網址 | `server.py`、`score.py` |
+| `LINE_CHANNEL_SECRET` | 驗簽章 | `server.py`、`score.py` |
+| `LINE_CHANNEL_ACCESS_TOKEN` | 呼叫 LINE API | `server.py` |
+| `LINE_API_BASE`、`LINE_API_DATA_BASE` | LINE API 的網址；`server.py --test` 時自動改成模擬 LINE | `server.py` |
+| `GEMINI_API_KEY` | 雲端模型的金鑰（範本預設；用哪一家由 NLU 組員決定） | 雲端零件 |
+| `ORDER_BOT_NLU`、`ORDER_BOT_MENU`、`ORDER_BOT_NORMALIZER`、`ORDER_BOT_ASR`、`ORDER_BOT_VISION` | 每個 port 用哪個零件，不填就是 `fake` | `adapters/__init__.py` |
+| `ORDER_BOT_LLM_CACHE`、`ORDER_BOT_LLM_CACHE_FILE` | 模型回答的錄音／重播；`score.py --cache` 會自己設 | `contract/llm_cache.py` |
+
+- **Colab**：金鑰放左邊 🔑 Secrets，名稱是 `GITHUB_TOKEN`、`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`，再加上啟動器第一格 `MODEL_KEYS` 列的雲端金鑰。
+- **GitHub Actions**：不需要任何 Secret。CI 用 `--cache replay` 重播 `llm_cache.jsonl`，不呼叫模型。
+- **Windows 安裝套件要加 `-X utf8`**：`python -X utf8 -m pip install -r requirements.txt`。不加的話，pip 用 cp950 讀不了檔案裡的中文註解，會出現 `UnicodeDecodeError`。
 
 ## 6. 部署
 
-<!-- 伺服器放哪裡（Colab T4＋tunnel／筆電／免費雲端主機／分離部署）、為什麼；測試時段誰開機。 -->
+| 情境 | 放哪裡 | 怎麼開 |
+|---|---|---|
+| 寫程式 | 自己的筆電 | `score.py --phase 2 --bot bot.py`（direct 模式），不用伺服器 |
+| 測 LINE 接頭 | 自己的筆電 | `server.py --test` ＋ `score.py --smoke`（或 `--mode webhook`），回覆送到 score.py 的模擬 LINE |
+| 測試時段、現場展示 | Colab T4 ＋ Cloudflare quick tunnel | 照 `colab_launcher.ipynb` 從上到下執行 |
+
+- **為什麼用 Colab**：自架模型（L7）和語音轉文字（L4）要 GPU，課程裡唯一免費的 GPU 是 Colab T4。
+  tunnel 網址每次開都會換，啟動器會自動把新網址設成 LINE 的 webhook。
+- **啟動器第一格要先改**：`REPO = "Ei0626/Order-Drinks"`（目前還是範本的 `your-team/order-bot`），`MODEL_KEYS` 改成實際用到的金鑰。平常測 `dev`，交作業後的展示改 `BRANCH = "main"`。
+- **模型等第一次用到才載入**，不在 import 或伺服器啟動時載入：`/health` 才能馬上回應，同一台 T4 上開兩個伺服器時，沒用到的那個也不會佔 GPU 記憶體。
+- **state 只存在記憶體**：伺服器重開，訂單就不見了。要不要存檔還沒決定（設計文件「待組員決定」）。
+- 測試時段誰負責開機：待定。
+
+## 7. 常用指令
+
+都在 repo 最上層執行。
+
+```
+# 安裝（Windows 一定要加 -X utf8）
+python -X utf8 -m pip install -r requirements.txt -r requirements-ci.txt
+
+# 合併進 dev 之前：三個都要過
+python -X utf8 tools/check_contract.py --phase 2 --bot bot.py
+python -m pytest -q tests
+python -X utf8 tools/score.py --phase 2 --bot bot.py
+
+# LINE 接頭（兩個終端機）
+python -X utf8 server.py --test
+python -X utf8 tools/score.py --smoke
+python -X utf8 tools/score.py --phase 2 --mode webhook
+
+# 改了提示詞或零件之後：重錄模型的回答，再 commit llm_cache.jsonl（CI 靠它重播）
+python -X utf8 tools/score.py --phase 2 --bot bot.py --cache record
+python -X utf8 tools/check_contract.py --phase 2 --bot bot.py --cache record
+```

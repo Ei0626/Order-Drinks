@@ -23,8 +23,8 @@ OP_KINDS = ("add", "copy", "modify", "cancel", "none")
 #   for_person  add、copy      喝的人；None = 發話者自己
 #   item        add、modify    品名原文，例如「四級春青茶」；核心用 MenuMatcher 換成菜單 id
 #   size        add、modify    "M" 或 "L"
-#   sugar       add、modify    甜度原文，例如「三分糖」；核心用 Normalizer 換成菜單寫法
-#   ice         add、modify    冰塊原文，例如「冰塊少一點」；核心用 Normalizer 換成菜單寫法
+#   sugar       add、modify    甜度，盡量用菜單寫法（提示詞附換算表）；口語例如「三分糖」，核心用 Normalizer 再換
+#   ice         add、modify    冰塊，盡量用菜單寫法（提示詞附換算表）；口語例如「冰塊少一點」，核心用 Normalizer 再換
 #   qty         add、copy、modify  杯數；add、copy 的 None = 1，modify 的 None = 不改
 #   cup         modify、cancel 杯子編號（狀態摘要裡的 #N）；None = 發話者正被追問的那杯，沒有就是他最近點的那杯
 #   from_cup    copy           複製哪一杯；None = 群組裡最近點的那一杯
@@ -75,7 +75,11 @@ class MenuMatcher(Protocol):
 
 
 class Normalizer(Protocol):
-    """甜度、冰塊的口語 → menu.json 的寫法。由誰負責還沒定（設計文件「待組員決定」第 1 項）。"""
+    """甜度、冰塊的口語 → menu.json 的寫法。
+
+    已定案：兩層都做。NLU 的提示詞附換算表、要求直接輸出菜單寫法；這裡是第二層，
+    菜單寫法原樣回傳，漏網的口語用同義詞表換，換不了回 None（核心會追問）。由誰實作還沒定。
+    """
 
     def normalize_sugar(self, raw: str) -> Optional[str]:
         """回傳 menu.json 的 sugar_levels 之一；對不到回 None，核心會追問。
