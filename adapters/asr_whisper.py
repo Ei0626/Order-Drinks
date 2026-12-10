@@ -8,14 +8,18 @@
 - 模型名稱從 ASR_MODEL 讀（筆電用 small；T4 可以用 large-v3-turbo 等更大的）。
 - 輸出一律簡轉繁（Whisper 的中文常常是簡體）。
 - 呼叫包在 cached(["asr", 模型, 檔案的 sha256])：CI 重播。
+- 解不出聲音（空檔、壞檔）或出錯，照 ports 的約定回 ""；只有 CacheMiss 往外丟（score.py 記成跳過）。
 """
 import hashlib
+import logging
 import os
 from functools import lru_cache
 
-from contract.llm_cache import cached
+from contract.llm_cache import CacheMiss, cached
 
 from .zh_tw import to_traditional
+
+log = logging.getLogger(__name__)
 
 MODEL = os.environ.get("ASR_MODEL", "small")
 # 給 Whisper 一點提示：用繁體、這是飲料點單（它會比較會寫「微糖」「去冰」）
@@ -46,16 +50,27 @@ def _decode(path):
         for frame in container.decode(audio=0):
             chunks += [f.to_ndarray().reshape(-1) for f in resampler.resample(frame)]
         chunks += [f.to_ndarray().reshape(-1) for f in resampler.resample(None)]
+    if not chunks:                          # 零長度、下載不完整：一個 frame 都沒有
+        return np.zeros(0, dtype=np.float32)
     return np.concatenate(chunks).astype(np.float32) / 32768.0
 
 
 def _run(path):
-    segments, _ = _model().transcribe(_decode(path), language="zh", initial_prompt=PROMPT, beam_size=5)
+    audio = _decode(path)
+    if audio.size == 0:
+        return ""
+    segments, _ = _model().transcribe(audio, language="zh", initial_prompt=PROMPT, beam_size=5)
     return "".join(s.text for s in segments).strip()
 
 
 def transcribe(path):
-    text = cached(["asr", MODEL, _sha256(path)], lambda: _run(path))
+    try:
+        text = cached(["asr", MODEL, _sha256(path)], lambda: _run(path))
+    except CacheMiss:
+        raise
+    except Exception:
+        log.exception("Whisper 轉文字失敗（%s），當成聽不出來", path)
+        return ""
     return to_traditional(text)
 
 

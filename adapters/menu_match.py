@@ -4,20 +4,24 @@
 
 順序照 phase2-requirements.md 的 L2：
   1. 完全一樣：正規化（去注音、全形轉半形、簡轉繁、去空白標點）後，和品名或 aliases 一樣
-  2. 相近字：字數一樣、不一樣的字都同音或近音（打錯字、語音轉錯：四級春 → 四季春），
-     而且只對到一個品項才算。對到兩個以上（芒果黑 → 芒果紅／綠／青）就交給下一步
+  2. 同音字：字數一樣、不一樣的字都同音（不分聲調；打錯字、語音轉錯：四級春 → 四季春），
+     而且只對到一個品項才算。對到兩個以上就交給下一步，不能猜
+     近音（捲舌、前後鼻音不分）不在這一步直接對：李子綠 → 荔枝綠 這種會把菜單沒有的東西
+     對成別的品項。近音只拿來幫第 3 步排候選，要不要算數交給第 4 步的 LLM
   3. embedding（L22）：和字面相似度一起排出前幾名候選；沒設定 MENU_EMBED_MODEL 就只用字面
   4. LLM 從前幾名挑，或回答「都不是」：pick 由呼叫的人傳進來（見 menu_pick_gemini.py）；
-     沒傳就不挑，回 None
+     沒傳就不挑、也不排候選（不呼叫任何模型），回 None。pick 出錯（網路、額度、沒金鑰）也當 None
 
 例子：
     match("珍奶ㄉ")     -> "CH02"   （1：去注音後是 aliases 的「珍奶」）
     match("四級春青茶") -> "TE03"   （2：級／季同音）
     match("烏龍綠")     -> None     （菜單沒有；字面像「烏龍茶」，但綠／茶不同音，不能猜）
+    match("李子綠")     -> None     （菜單沒有；和「荔枝綠」只是近音，不直接對）
     candidates("烏龍綠", 3) -> [Candidate("TE04", "黃金烏龍", 0.8), ...]
 """
 import difflib
 import json
+import logging
 import os
 import pathlib
 import re
@@ -26,8 +30,9 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable, Optional
 
-from contract.llm_cache import cached
+from contract.llm_cache import CacheMiss, cached
 
+log = logging.getLogger(__name__)
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 EMBED_MODEL = os.environ.get("MENU_EMBED_MODEL", "")        # 空的 = 不用 embedding
 TOP_K = 5
@@ -35,7 +40,8 @@ TOP_K = 5
 # 注音符號（ㄅ–ㄩ、擴充）和聲調符號：注音文「珍奶ㄉ」「去冰ㄛ」
 _BOPOMOFO = re.compile(r"[㄀-ㄯㆠ-ㆿˇˊˋ˙]")
 _NOISE = re.compile(r"[\s\W_]+")
-# 台灣常見的近音（捲舌不分、前後鼻音不分），語音轉文字也常這樣錯
+# 台灣常見的近音（捲舌不分、前後鼻音不分），語音轉文字也常這樣錯。
+# 只用來排候選（_pinyin_str），不用來直接對到品項（見最上面第 2 步）
 _NEAR = [("zh", "z"), ("ch", "c"), ("sh", "s"), ("ing", "in"), ("eng", "en"), ("ang", "an")]
 
 
@@ -85,14 +91,16 @@ def normalize(name):
 
 @lru_cache(maxsize=None)
 def _sounds(ch):
-    """一個字所有可能的讀音（不分聲調），再加上近音的寫法。"""
+    """一個字所有可能的讀音（不分聲調、含破音字）。不含近音。"""
     from pypinyin import Style, pinyin
-    out = set()
-    for p in pinyin(ch, style=Style.NORMAL, heteronym=True)[0]:
-        out.add(p)
-        for a, b in _NEAR:
-            out.add(p.replace(a, b))
-    return frozenset(out)
+    return frozenset(pinyin(ch, style=Style.NORMAL, heteronym=True)[0])
+
+
+def _fold_near(p):
+    """把近音併成同一種寫法：zhi → zi、qing → qin。"""
+    for a, b in _NEAR:
+        p = p.replace(a, b)
+    return p
 
 
 def _similar_chars(a, b):
@@ -104,8 +112,9 @@ def _similar(a, b):
 
 
 def _pinyin_str(s):
+    """拼音字串，近音併在一起：排候選時，李子綠和荔枝綠的「音」會很像。"""
     from pypinyin import Style, lazy_pinyin
-    return " ".join(lazy_pinyin(s, style=Style.NORMAL))
+    return " ".join(_fold_near(p) for p in lazy_pinyin(s, style=Style.NORMAL))
 
 
 def _lexical(q, n):
@@ -115,11 +124,13 @@ def _lexical(q, n):
     return max(by_char, by_sound)
 
 
+@lru_cache(maxsize=None)
 def _embed(text):
+    """記在記憶體：菜單一百多個名字只算一次，不會每則訊息都重算。"""
     def call():
         vec = _st_model().encode(text, normalize_embeddings=True)
         return [round(float(x), 4) for x in vec]
-    return cached(["embed", EMBED_MODEL, text], call)
+    return tuple(cached(["embed", EMBED_MODEL, text], call))
 
 
 @lru_cache(maxsize=None)
@@ -153,6 +164,8 @@ def lookup(name, pick: Optional[Callable] = None, k=TOP_K):
 
     pick(name, candidates) -> item_id | None：第 4 步，讓 LLM 從候選挑。
     它回傳不在候選裡的 id 也當成 None（不准發明品項）。
+    沒傳 pick 就不排候選（candidates 是空的）：rules 零件一定不呼叫模型。
+    pick 丟出例外（網路、額度、沒金鑰）也當成 None，只有 CacheMiss 往外丟（score.py 要記成跳過）。
     """
     q = normalize(name)
     if not q:
@@ -163,9 +176,17 @@ def lookup(name, pick: Optional[Callable] = None, k=TOP_K):
     similar = {item_id for item_id, _, names in _menu() if any(_similar(q, n) for n in names)}
     if len(similar) == 1:
         return MatchResult(similar.pop(), "similar")
+    if pick is None:
+        return MatchResult(None, "none")
     cands = candidates(name, k)
-    if pick is not None and cands:
-        chosen = pick(name, cands)
+    if cands:
+        try:
+            chosen = pick(name, cands)
+        except CacheMiss:
+            raise
+        except Exception:
+            log.exception("菜單比對第 4 步（LLM 挑選）失敗，「%s」當成菜單沒有", name)
+            chosen = None
         if chosen in {c.item_id for c in cands}:
             return MatchResult(chosen, "llm", cands)
     return MatchResult(None, "none", cands)

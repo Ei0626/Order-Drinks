@@ -16,6 +16,8 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]          # adapters/ 在最上層；contract/ 在 tools/ 裡
 os.environ.setdefault("ORDER_BOT_LLM_CACHE", "replay")
+# 不管在哪個資料夾跑 pytest，都讀／寫 repo 最上層那一份（和 test_ports.py 一樣）
+os.environ.setdefault("ORDER_BOT_LLM_CACHE_FILE", str(ROOT / "llm_cache.jsonl"))
 
 from contract.llm_cache import CacheMiss  # noqa: E402
 
@@ -66,13 +68,22 @@ def cer(hyp, ref):
     return row[-1] / max(len(ref), 1)
 
 
+def _need(name):
+    """不是 replay 就會真的呼叫模型：先確認叫得起來，叫不起來就跳過。
+    （零件出錯會回 ""，不先檢查的話，沒金鑰會被當成「轉出來是空的」而失敗。）"""
+    if os.environ["ORDER_BOT_LLM_CACHE"] == "replay":
+        return
+    if name == "gemini" and not os.environ.get("GEMINI_API_KEY"):   # media_gemini 匯入時已經讀過 .env
+        pytest.skip("沒有設定 GEMINI_API_KEY（填在 .env）")
+    if name == "whisper":
+        pytest.importorskip("faster_whisper", reason="沒裝 faster-whisper（pip install -r requirements.txt）")
+
+
 def _run(fn, path):
     try:
         return fn(str(path))
     except CacheMiss:
         pytest.skip("llm_cache.jsonl 沒錄到（用 ORDER_BOT_LLM_CACHE=record 跑一次）")
-    except KeyError as e:                   # 沒設金鑰
-        pytest.skip(f"沒有設定 {e}")
 
 
 def _check_format(text):
@@ -83,7 +94,9 @@ def _check_format(text):
 @pytest.mark.parametrize("name", ["whisper", "gemini"])
 @pytest.mark.parametrize("path, gold", AUDIO, ids=[p.name for p, _ in AUDIO])
 def test_asr(name, path, gold):
-    text = _run(_asr_adapters()[name], path)
+    fn = _asr_adapters()[name]
+    _need(name)
+    text = _run(fn, path)
     _check_format(text)
     assert cer(text, gold) <= MAX_CER, f"{text}  ≠  {gold}"
 
@@ -91,7 +104,32 @@ def test_asr(name, path, gold):
 @pytest.mark.parametrize("name", ["gemini"])
 @pytest.mark.parametrize("path, gold", IMAGES, ids=[p.name for p, _ in IMAGES])
 def test_image(name, path, gold):
-    text = _run(_image_adapters()[name], path)
+    fn = _image_adapters()[name]
+    _need(name)
+    text = _run(fn, path)
     _check_format(text)
     assert cer(text, gold) <= MAX_CER, f"{text}  ≠  {gold}"
     assert len(text.strip().splitlines()) >= len(gold.splitlines()) - 1   # 一行一杯：行數要留著
+
+
+ALL = [("asr", "whisper"), ("asr", "gemini"), ("image", "gemini")]
+
+
+def _adapter(kind, name):
+    return (_asr_adapters() if kind == "asr" else _image_adapters())[name]
+
+
+@pytest.mark.parametrize("kind, name", ALL)
+def test_error_returns_empty(kind, name, tmp_path):
+    """檔案不見、壞掉這類錯誤：照 ports 的約定回 ""，不要讓例外丟到核心。"""
+    assert _adapter(kind, name)(str(tmp_path / "不存在.m4a")) == ""
+
+
+@pytest.mark.parametrize("kind, name", ALL)
+def test_cache_miss_still_raises(kind, name, tmp_path, monkeypatch):
+    """CacheMiss 要往外丟：score.py 才會記成「跳過」，不是記成「聽不出來」。"""
+    monkeypatch.setenv("ORDER_BOT_LLM_CACHE", "replay")
+    path = tmp_path / "沒錄過.m4a"
+    path.write_bytes(os.urandom(64))                     # 內容是新的：一定沒錄過
+    with pytest.raises(CacheMiss):
+        _adapter(kind, name)(str(path))

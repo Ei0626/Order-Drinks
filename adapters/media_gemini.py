@@ -8,18 +8,26 @@
 語音的自架版在 asr_whisper.py（L7）；這裡的語音是 L5 的雲端比較組。
 金鑰從 .env 的 GEMINI_API_KEY 讀；模型名稱從 GEMINI_MODEL 讀。
 呼叫包在 cached([種類, 模型, 提示詞, 檔案的 sha256])：CI 重播。
+出錯（網路、額度、沒金鑰、檔案壞掉）照 ports 的約定回 ""（核心會當成聽不出來／看不出來）；
+只有 CacheMiss 往外丟，score.py 要記成跳過。
 """
 import hashlib
+import logging
 import mimetypes
 import os
 import pathlib
 import re
 from functools import lru_cache
 
-from contract.llm_cache import cached
+from dotenv import load_dotenv
+
+from contract.llm_cache import CacheMiss, cached
 
 from .zh_tw import to_traditional
 
+log = logging.getLogger(__name__)
+# score.py、pytest 不會幫忙讀 .env（只有 server.py 會）；已經設好的環境變數不會被蓋掉
+load_dotenv(pathlib.Path(__file__).resolve().parents[1] / ".env")
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
 ASR_PROMPT = "把這段語音逐字聽寫成繁體中文。只輸出聽到的內容，不要加任何說明。"
@@ -40,14 +48,20 @@ def _mime(path):
 
 
 def _ask(kind, prompt, path):
-    data = pathlib.Path(path).read_bytes()
+    try:
+        data = pathlib.Path(path).read_bytes()
 
-    def call():
-        from google.genai import types
-        part = types.Part.from_bytes(data=data, mime_type=_mime(path))
-        return _client().models.generate_content(model=MODEL, contents=[prompt, part]).text
+        def call():
+            from google.genai import types
+            part = types.Part.from_bytes(data=data, mime_type=_mime(path))
+            return _client().models.generate_content(model=MODEL, contents=[prompt, part]).text
 
-    text = cached([kind, MODEL, prompt, hashlib.sha256(data).hexdigest()], call)
+        text = cached([kind, MODEL, prompt, hashlib.sha256(data).hexdigest()], call)
+    except CacheMiss:
+        raise
+    except Exception:
+        log.exception("Gemini %s 失敗（%s），當成沒有內容", kind, path)
+        return ""
     return to_traditional((text or "").strip())
 
 
