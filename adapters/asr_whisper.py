@@ -1,0 +1,66 @@
+"""L4 語音（自架，L7）：音檔 -> 繁體中文文字。用 faster-whisper，筆電 CPU、Colab T4 都能跑。
+
+    transcribe("phase2/dev/media/chat01_e05.m4a")
+    -> "我要一杯大杯的黃金烏龍,半糖,少冰"
+
+- 不用另外裝 ffmpeg：faster-whisper 用 PyAV 解 m4a。
+- 模型等第一次用到才載入；有 GPU 就用 float16，沒有就 CPU int8。
+- 模型名稱從 ASR_MODEL 讀（筆電用 small；T4 可以用 large-v3-turbo 等更大的）。
+- 輸出一律簡轉繁（Whisper 的中文常常是簡體）。
+- 呼叫包在 cached(["asr", 模型, 檔案的 sha256])：CI 重播。
+"""
+import hashlib
+import os
+from functools import lru_cache
+
+from contract.llm_cache import cached
+
+from .zh_tw import to_traditional
+
+MODEL = os.environ.get("ASR_MODEL", "small")
+# 給 Whisper 一點提示：用繁體、這是飲料點單（它會比較會寫「微糖」「去冰」）
+PROMPT = "以下是繁體中文的飲料點單：中杯、大杯，全糖、半糖、少糖、微糖、無糖，正常冰、少冰、微冰、去冰、熱的。"
+
+
+@lru_cache(maxsize=None)
+def _model():
+    import ctranslate2                      # 要用才載入
+    from faster_whisper import WhisperModel
+    if ctranslate2.get_cuda_device_count() > 0:
+        return WhisperModel(MODEL, device="cuda", compute_type="float16")
+    return WhisperModel(MODEL, device="cpu", compute_type="int8")
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def _decode(path):
+    """音檔 -> 16 kHz 單聲道 float32。自己解：faster-whisper 內建的解碼和新版 PyAV 不合。"""
+    import av
+    import numpy as np
+    resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=16000)
+    chunks = []
+    with av.open(str(path)) as container:
+        for frame in container.decode(audio=0):
+            chunks += [f.to_ndarray().reshape(-1) for f in resampler.resample(frame)]
+        chunks += [f.to_ndarray().reshape(-1) for f in resampler.resample(None)]
+    return np.concatenate(chunks).astype(np.float32) / 32768.0
+
+
+def _run(path):
+    segments, _ = _model().transcribe(_decode(path), language="zh", initial_prompt=PROMPT, beam_size=5)
+    return "".join(s.text for s in segments).strip()
+
+
+def transcribe(path):
+    text = cached(["asr", MODEL, _sha256(path)], lambda: _run(path))
+    return to_traditional(text)
+
+
+class WhisperASR:
+    """ports.ASR 的零件。"""
+
+    def transcribe(self, path):
+        return transcribe(path)

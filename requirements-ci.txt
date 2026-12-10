@@ -4,3 +4,5 @@
 
 python-dotenv==1.2.2      # server.py 用 load_dotenv() 讀 .env
 pytest==9.2.0             # check.yml 的「單元測試」步驟
+opencc-python-reimplemented==0.1.7   # adapters/menu_match.py、zh_tw.py：簡轉繁（純 Python）
+pypinyin==0.55.0                     # adapters/menu_match.py：同音、近音
