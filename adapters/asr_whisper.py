@@ -7,7 +7,9 @@
 - 模型等第一次用到才載入；有 GPU 就用 float16，沒有就 CPU int8。
 - 模型名稱從 ASR_MODEL 讀（筆電用 small；T4 可以用 large-v3-turbo 等更大的）。
 - 輸出一律簡轉繁（Whisper 的中文常常是簡體）。
-- 呼叫包在 cached(["asr", 模型, 檔案的 sha256])：CI 重播。
+- 呼叫包在 cached(["asr", 模型, 提示詞, 解碼設定, 檔案的 sha256])：CI 重播。
+  改了 PROMPT 或 OPTIONS，key 就跟著變，要重錄（不會拿到舊提示詞的結果）。
+- 開 vad_filter：先切掉靜音再辨識，避免 Whisper 在靜音段把提示詞原樣吐出來。
 - 解不出聲音（空檔、壞檔）或出錯，照 ports 的約定回 ""；只有 CacheMiss 往外丟（score.py 記成跳過）。
 """
 import hashlib
@@ -24,6 +26,8 @@ log = logging.getLogger(__name__)
 MODEL = os.environ.get("ASR_MODEL", "small")
 # 給 Whisper 一點提示：用繁體、這是飲料點單（它會比較會寫「微糖」「去冰」）
 PROMPT = "以下是繁體中文的飲料點單：中杯、大杯，全糖、半糖、少糖、微糖、無糖，正常冰、少冰、微冰、去冰、熱的。"
+# 傳給 transcribe 的設定；會影響結果，所以也放進快取的 key
+OPTIONS = {"language": "zh", "beam_size": 5, "vad_filter": True}
 
 
 @lru_cache(maxsize=None)
@@ -59,13 +63,13 @@ def _run(path):
     audio = _decode(path)
     if audio.size == 0:
         return ""
-    segments, _ = _model().transcribe(audio, language="zh", initial_prompt=PROMPT, beam_size=5)
+    segments, _ = _model().transcribe(audio, initial_prompt=PROMPT, **OPTIONS)
     return "".join(s.text for s in segments).strip()
 
 
 def transcribe(path):
     try:
-        text = cached(["asr", MODEL, _sha256(path)], lambda: _run(path))
+        text = cached(["asr", MODEL, PROMPT, OPTIONS, _sha256(path)], lambda: _run(path))
     except CacheMiss:
         raise
     except Exception:
